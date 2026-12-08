@@ -1,0 +1,38 @@
+[package]
+name = "getlink"
+version = "0.1.0"
+edition = "2024"
+default-run = "getlink"
+
+[[bin]]
+name = "getlink-gui"
+path = "src/gui.rs"
+required-features = ["desktop"]
+
+[features]
+desktop = ["dep:eframe", "dep:rfd", "dep:aes-gcm", "dep:base64", "dep:bs58", "dep:flate2", "dep:percent-encoding", "dep:regex", "dep:ring", "dep:serde_json", "dep:tempfile", "dep:tao", "dep:webview2-com", "dep:windows-core", "dep:wry", "reqwest/cookies", "reqwest/form", "reqwest/json"]
+
+[dependencies]
+aes-gcm = { version = "0.10", optional = true }
+base64 = { version = "0.22", optional = true }
+bs58 = { version = "0.5", optional = true }
+clap = { version = "4.6", features = ["derive"] }
+eframe = { version = "0.37", optional = true, default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow", "system_fonts", "wayland", "x11"] }
+flate2 = { version = "1", optional = true }
+percent-encoding = { version = "2", optional = true }
+regex = { version = "1", optional = true }
+reqwest = { version = "0.13", features = ["blocking"] }
+rfd = { version = "0.18", optional = true }
+ring = { version = "0.17", optional = true }
+scraper = "0.29"
+serde_json = { version = "1", optional = true }
+tempfile = { version = "3", optional = true }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+tao = { version = "0.38", optional = true, default-features = false, features = ["rwh_06"] }
+webview2-com = { version = "0.39", optional = true }
+windows-core = { version = "0.62", optional = true }
+wry = { version = "0.58", optional = true, default-features = false }
+
+[target.'cfg(target_os = "windows")'.dev-dependencies]
+winit = { version = "0.30", default-features = false }
