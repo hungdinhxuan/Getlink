@@ -5,7 +5,7 @@ use std::sync::{
     mpsc::{self, Receiver, TryRecvError},
 };
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use eframe::egui::{self, Button, Color32, FontId, RichText, TextStyle};
 use reqwest::Url;
@@ -14,17 +14,17 @@ use reqwest::Url;
 use crate::updater;
 use crate::{
     downloads::{self, Progress, Summary},
-    mirrors::{self, Mirror},
+    mirrors::{self, Article},
+    queue::{self, DEFAULT_HOST, Estimate, Item, State},
 };
 
 const BLUE: Color32 = Color32::from_rgb(29, 78, 216);
 const ERROR: Color32 = Color32::from_rgb(153, 27, 27);
-const URL_DELAY: Duration = Duration::from_millis(450);
 
 pub fn run() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([640.0, 510.0])
+            .with_inner_size([640.0, 680.0])
             .with_min_inner_size([390.0, 330.0]),
         renderer: eframe::Renderer::Glow,
         ..Default::default()
@@ -60,7 +60,10 @@ pub fn run() -> eframe::Result {
     )
 }
 
-type MirrorResult = Result<Vec<Mirror>, String>;
+struct LookupJob {
+    url: Url,
+    result: Receiver<Result<Article, String>>,
+}
 
 enum DownloadEvent {
     Progress(Progress),
@@ -69,6 +72,7 @@ enum DownloadEvent {
 }
 
 struct DownloadJob {
+    url: Url,
     events: Receiver<DownloadEvent>,
     cancel: Arc<AtomicBool>,
 }
@@ -113,15 +117,13 @@ impl UpdateState {
 #[derive(Default)]
 struct Desktop {
     input: String,
-    edited: Option<Instant>,
-    submitted: String,
-    lookup: Option<Receiver<MirrorResult>>,
-    mirrors: Vec<Mirror>,
-    selected: usize,
+    lookup: Option<LookupJob>,
+    items: Vec<Item>,
+    running: bool,
     folder: Option<PathBuf>,
     download: Option<DownloadJob>,
     progress: Option<Progress>,
-    estimate_speed: f64,
+    estimate: Estimate,
     message: Option<(String, bool)>,
     #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
     update: UpdateState,
@@ -132,113 +134,116 @@ impl Desktop {
         #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
         self.update.refresh();
 
-        if let Some(lookup) = &self.lookup {
-            match lookup.try_recv() {
-                Ok(result) => {
-                    self.lookup = None;
-                    if self.submitted == self.input.trim() {
-                        match result {
-                            Ok(mirrors) => {
-                                self.selected = mirrors
-                                    .iter()
-                                    .position(|mirror| {
-                                        mirror.host.eq_ignore_ascii_case("DataNodes")
-                                    })
-                                    .unwrap_or(0);
-                                self.mirrors = mirrors;
-                            }
-                            Err(error) => self.message = Some((error, true)),
-                        }
+        if let Some(job) = self.lookup.take() {
+            let result = match job.result.try_recv() {
+                Ok(result) => Some(result),
+                Err(TryRecvError::Disconnected) => Some(Err("Đọc URL bị gián đoạn.".into())),
+                Err(TryRecvError::Empty) => None,
+            };
+            if let Some(result) = result {
+                if let Some(item) = self
+                    .items
+                    .iter_mut()
+                    .find(|item| item.url == job.url && matches!(item.state, State::Reading))
+                {
+                    match result {
+                        Ok(article) => item.set_article(article),
+                        Err(error) => item.state = State::ReadFailed(error),
                     }
                 }
-                Err(TryRecvError::Disconnected) => {
-                    self.lookup = None;
-                    self.message = Some(("Đọc URL bị gián đoạn.".into(), true));
-                }
-                Err(TryRecvError::Empty) => {}
+            } else {
+                self.lookup = Some(job);
             }
         }
+        self.start_lookup(ctx);
 
-        if let Some(job) = &self.download {
-            let mut finished = false;
-            loop {
+        if let Some(job) = self.download.take() {
+            let summary = loop {
                 match job.events.try_recv() {
                     Ok(DownloadEvent::Progress(progress)) => {
-                        let speed = progress.bytes_per_second;
-                        self.estimate_speed = if speed > 0.0
-                            && self.estimate_speed > 0.0
-                            && self
-                                .progress
-                                .as_ref()
-                                .is_some_and(|previous| previous.current == progress.current)
-                        {
-                            self.estimate_speed * 0.75 + speed * 0.25
-                        } else {
-                            speed
-                        };
+                        self.estimate.observe(&progress);
                         self.progress = Some(progress);
                     }
-                    Ok(DownloadEvent::Finished(summary)) => {
-                        self.finish(summary);
-                        finished = true;
-                        break;
-                    }
+                    Ok(DownloadEvent::Finished(summary)) => break Some(summary),
                     Ok(DownloadEvent::Error(error)) => {
-                        self.message = Some((error, true));
-                        finished = true;
-                        break;
+                        break Some(Summary {
+                            first_error: Some(error),
+                            ..Default::default()
+                        });
                     }
                     Err(TryRecvError::Disconnected) => {
-                        self.message = Some(("Tiến trình tải bị gián đoạn.".into(), true));
-                        finished = true;
-                        break;
+                        break Some(Summary {
+                            first_error: Some("Tiến trình tải bị gián đoạn.".into()),
+                            ..Default::default()
+                        });
                     }
-                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Empty) => break None,
                 }
-            }
-            if finished {
-                self.download = None;
+            };
+            if let Some(summary) = summary {
+                if summary.cancelled {
+                    self.running = false;
+                }
+                if let Some(item) = self.items.iter_mut().find(|item| item.url == job.url) {
+                    item.finish(summary);
+                }
                 if let Some(progress) = &mut self.progress {
                     progress.bytes_per_second = 0.0;
                 }
-            }
-        }
-
-        if self.lookup.is_none()
-            && self.download.is_none()
-            && let Some(edited) = self.edited
-        {
-            let remaining = URL_DELAY.saturating_sub(edited.elapsed());
-            if remaining.is_zero() {
-                self.edited = None;
-                self.start_lookup(ctx);
             } else {
-                ctx.request_repaint_after(remaining);
+                self.download = Some(job);
             }
         }
+        self.start_next(ctx);
+    }
+
+    fn add_input(&mut self, ctx: &egui::Context) {
+        if self.input.trim().is_empty() {
+            return;
+        }
+        let added = queue::add_urls(&mut self.items, &self.input);
+        self.input = added.invalid.join("\n");
+        let mut messages = Vec::new();
+        if added.count > 0 {
+            messages.push(format!("Đã thêm {} bài.", added.count));
+        }
+        if added.duplicates > 0 {
+            messages.push(format!("Đã bỏ qua {} URL trùng.", added.duplicates));
+        }
+        if !added.invalid.is_empty() {
+            messages.push(format!(
+                "Sửa {} URL chưa hợp lệ trong ô nhập.",
+                added.invalid.len()
+            ));
+        }
+        self.message = Some((messages.join(" "), !added.invalid.is_empty()));
+        self.start_lookup(ctx);
     }
 
     fn start_lookup(&mut self, ctx: &egui::Context) {
-        let input = self.input.trim();
-        if input.is_empty() || self.submitted == input {
+        if self.lookup.is_some() {
             return;
         }
-        self.submitted = input.into();
-        let Some(url) = Url::parse(input).ok().filter(mirrors::is_http) else {
-            self.message = Some((
-                "Nhập URL đầy đủ bắt đầu bằng https:// hoặc http://.".into(),
-                true,
-            ));
+        let Some(item) = self
+            .items
+            .iter_mut()
+            .find(|item| matches!(item.state, State::Pending))
+        else {
             return;
         };
+        item.state = State::Reading;
+        let url = item.url.clone();
         let (send, receive) = mpsc::channel();
-        self.lookup = Some(receive);
+        self.lookup = Some(LookupJob {
+            url: url.clone(),
+            result: receive,
+        });
         let ctx = ctx.clone();
         thread::spawn(move || {
             let result = downloads::client()
                 .map_err(|error| error.to_string())
                 .and_then(|client| {
-                    mirrors::load_mirrors(&client, url).map_err(|error| error.to_string())
+                    mirrors::load_article(&client, url).map_err(|error| error.to_string())
                 });
             let _ = send.send(result);
             ctx.request_repaint();
@@ -251,68 +256,72 @@ impl Desktop {
             dialog = dialog.set_directory(folder);
         }
         if let Some(folder) = dialog.pick_folder() {
+            if self.folder.as_ref() != Some(&folder) {
+                for item in &mut self.items {
+                    item.directory = None;
+                }
+            }
             self.folder = Some(folder);
         }
     }
 
     fn start_download(&mut self, ctx: &egui::Context) {
+        self.add_input(ctx);
+        if !self.items.iter().any(Item::is_eligible) {
+            return;
+        }
         if self.folder.is_none() {
             self.choose_folder();
         }
-        let (Some(folder), Some(mirror)) = (self.folder.clone(), self.mirrors.get(self.selected))
-        else {
+        self.running = self.folder.is_some();
+        self.start_next(ctx);
+    }
+
+    fn start_next(&mut self, ctx: &egui::Context) {
+        if !self.running || self.download.is_some() {
+            return;
+        }
+        let Some(root) = &self.folder else {
+            self.running = false;
+            return;
+        };
+        let use_subfolder = self.items.len() > 1;
+        let Some(item) = self.items.iter_mut().find(|item| item.is_eligible()) else {
+            self.running = false;
+            return;
+        };
+        let Some(mirror) = item.mirror() else {
             return;
         };
         let parts = mirror.parts.clone();
         let host = mirror.host.clone();
+        let folder = item.destination(root, use_subfolder);
+        item.state = State::Downloading;
         let (send, events) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
         self.download = Some(DownloadJob {
+            url: item.url.clone(),
             events,
             cancel: Arc::clone(&cancel),
         });
         self.progress = None;
-        self.estimate_speed = 0.0;
-        self.message = None;
+        self.estimate = Estimate::default();
         let ctx = ctx.clone();
         thread::spawn(move || {
             let report = |progress: &Progress| {
                 let _ = send.send(DownloadEvent::Progress(progress.clone()));
                 ctx.request_repaint();
             };
-            let finished = match downloads::download_mirror(&host, &parts, &folder, &cancel, report)
-            {
+            let result = std::fs::create_dir_all(&folder)
+                .map_err(|error| error.into())
+                .and_then(|()| downloads::download_mirror(&host, &parts, &folder, &cancel, report));
+            let finished = match result {
                 Ok(summary) => DownloadEvent::Finished(summary),
                 Err(error) => DownloadEvent::Error(error.to_string()),
             };
             let _ = send.send(finished);
             ctx.request_repaint();
         });
-    }
-
-    fn finish(&mut self, summary: Summary) {
-        let available = summary.completed + summary.existing;
-        let mut detail = if summary.cancelled {
-            format!("Đã dừng. Có {available} tệp trong thư mục.")
-        } else if summary.first_error.is_some() || summary.unavailable > 0 {
-            format!("Có {available} tệp trong thư mục.")
-        } else {
-            format!("Hoàn tất {available} tệp.")
-        };
-        if summary.unavailable > 0 {
-            detail.push_str(&format!(
-                " Máy chủ báo không tìm thấy {} tệp (HTTP 404/410).",
-                summary.unavailable
-            ));
-        }
-        if let Some(error) = &summary.first_error {
-            detail.push('\n');
-            detail.push_str(error);
-        }
-        self.message = Some((
-            detail,
-            summary.unavailable > 0 || summary.first_error.is_some(),
-        ));
     }
 
     fn draw(&mut self, ui: &mut egui::Ui) {
@@ -323,124 +332,220 @@ impl Desktop {
             ui.label(RichText::new(concat!("v", env!("CARGO_PKG_VERSION"))).weak());
         });
         ui.add_space(12.0);
+
         let url_label = ui.label(RichText::new("URL bài viết").strong());
-        let input = ui
-            .add_enabled(
-                !downloading,
-                egui::TextEdit::singleline(&mut self.input)
-                    .hint_text("Dán URL bài viết FitGirl")
-                    .desired_width(f32::INFINITY)
-                    .min_size(egui::vec2(0.0, 44.0)),
-            )
-            .labelled_by(url_label.id);
-        if input.changed() {
-            self.submitted.clear();
-            self.edited = Some(Instant::now());
-            self.mirrors.clear();
-            self.progress = None;
-            self.message = None;
-            ctx.request_repaint_after(URL_DELAY);
-        }
-        if input.lost_focus()
-            && ui.input(|input| input.key_pressed(egui::Key::Enter))
-            && self.lookup.is_none()
-        {
-            self.submitted.clear();
-            self.edited = None;
-            self.start_lookup(&ctx);
-        }
-        ui.add_space(4.0);
-
-        let mirror_label = ui.label(RichText::new("Máy chủ tải").strong());
-        let selection = self.mirrors.get(self.selected);
-        let label = selection
-            .map(|mirror| format!("{} · {} tệp", mirror.label, mirror.parts.len()))
-            .unwrap_or_else(|| {
-                if self.lookup.is_some() {
-                    "Đang đọc bài viết…".into()
-                } else {
-                    "Chọn máy chủ".into()
-                }
-            });
-        let previous = self.selected;
-        let response = ui.add_enabled_ui(!downloading && !self.mirrors.is_empty(), |ui| {
-            egui::ComboBox::from_id_salt("mirror")
-                .width(ui.available_width())
-                .selected_text(label)
-                .show_ui(ui, |ui| {
-                    for (index, mirror) in self.mirrors.iter().enumerate() {
-                        ui.selectable_value(
-                            &mut self.selected,
-                            index,
-                            format!("{} · {} tệp", mirror.label, mirror.parts.len()),
-                        );
-                    }
-                })
-        });
-        response.inner.response.labelled_by(mirror_label.id);
-        if self.selected != previous {
-            self.progress = None;
-            self.message = None;
-        }
-
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            if ui
-                .add_enabled(!downloading, Button::new("Chọn thư mục…"))
-                .clicked()
-            {
-                self.choose_folder();
-            }
-            let folder = self
-                .folder
-                .as_ref()
-                .map(|folder| folder.display().to_string());
-            let folder = folder.as_deref().unwrap_or("Chưa chọn nơi lưu");
-            ui.add(egui::Label::new(folder).truncate())
-                .on_hover_text(folder);
-        });
-
-        ui.add_space(4.0);
-        if let Some(job) = &self.download {
-            let stopping = job.cancel.load(Ordering::Relaxed);
+        ui.add(
+            egui::TextEdit::multiline(&mut self.input)
+                .hint_text("Dán URL FitGirl, mỗi bài một dòng")
+                .desired_rows(3)
+                .desired_width(f32::INFINITY),
+        )
+        .labelled_by(url_label.id);
+        ui.horizontal_wrapped(|ui| {
             if ui
                 .add_enabled(
-                    !stopping,
-                    Button::new(if stopping {
-                        "Đang dừng…"
-                    } else {
-                        "Dừng tải"
-                    }),
+                    !self.input.trim().is_empty(),
+                    Button::new("Thêm vào hàng đợi"),
                 )
                 .clicked()
             {
-                job.cancel.store(true, Ordering::Relaxed);
+                self.add_input(&ctx);
             }
-        } else {
-            let button = Button::new(RichText::new("Tải xuống").strong().color(Color32::WHITE))
-                .fill(BLUE)
-                .min_size(egui::vec2(126.0, 44.0));
-            if ui.add_enabled(!self.mirrors.is_empty(), button).clicked() {
-                self.start_download(&ctx);
-            }
-        }
-
-        if let Some(progress) = &self.progress {
-            ui.add_space(8.0);
-            draw_progress(ui, progress, downloading, self.estimate_speed);
-        }
+            ui.label(RichText::new(format!("Nguồn mặc định {DEFAULT_HOST}")).weak());
+        });
         if let Some((message, error)) = &self.message {
-            ui.add_space(4.0);
             if *error {
                 ui.colored_label(ERROR, message);
             } else {
                 ui.label(message);
             }
         }
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(!self.running && !downloading, Button::new("Chọn thư mục…"))
+                .clicked()
+            {
+                self.choose_folder();
+            }
+            let folder = self
+                .folder
+                .as_deref()
+                .map(|folder| folder.display().to_string());
+            let folder = folder.as_deref().unwrap_or("Chưa chọn nơi lưu");
+            ui.add(egui::Label::new(folder).truncate())
+                .on_hover_text(folder);
+        });
+
+        ui.add_space(8.0);
+        if self.running || downloading {
+            let stopping = !self.running;
+            if ui
+                .add_enabled(
+                    !stopping,
+                    Button::new(if stopping {
+                        "Đang dừng…"
+                    } else {
+                        "Tạm dừng hàng đợi"
+                    }),
+                )
+                .clicked()
+            {
+                self.running = false;
+                if let Some(job) = &self.download {
+                    job.cancel.store(true, Ordering::Relaxed);
+                }
+            }
+        } else {
+            let button = Button::new(RichText::new("Tải hàng đợi").strong().color(Color32::WHITE))
+                .fill(BLUE)
+                .min_size(egui::vec2(126.0, 44.0));
+            let ready = !self.input.trim().is_empty() || self.items.iter().any(Item::is_eligible);
+            if ui.add_enabled(ready, button).clicked() {
+                self.start_download(&ctx);
+            }
+        }
+
+        if !self.items.is_empty() {
+            ui.add_space(12.0);
+            ui.separator();
+            let finished = self
+                .items
+                .iter()
+                .filter(|item| matches!(item.state, State::Finished { failed: false, .. }))
+                .count();
+            ui.heading(format!(
+                "Hàng đợi · {finished}/{} bài hoàn tất",
+                self.items.len()
+            ));
+            if self.running && self.download.is_none() {
+                ui.label("Đang đọc thông tin bài tiếp theo…");
+            }
+            self.draw_queue(ui);
+        }
         #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-        self.draw_update(ui, downloading);
+        self.draw_update(ui, self.running || downloading);
     }
 
+    fn draw_queue(&mut self, ui: &mut egui::Ui) {
+        let active = self.download.as_ref().map(|job| &job.url);
+        let waiting = self.items.iter().any(Item::is_eligible);
+        let waiting_bytes = queue::waiting_bytes(&self.items, self.estimate.typical_part());
+        let mut remove = None;
+        for (index, item) in self.items.iter_mut().enumerate() {
+            let downloading = active == Some(&item.url);
+            ui.push_id(item.url.clone(), |ui| {
+                ui.group(|ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        if ui.add_enabled(!downloading, Button::new("Xóa")).clicked() {
+                            remove = Some(index);
+                        }
+                        ui.add(egui::Label::new(RichText::new(&item.title).strong()).truncate())
+                            .on_hover_text(item.url.as_str());
+                    });
+                    match &item.state {
+                        State::Pending => {
+                            ui.label("Chờ đọc bài viết");
+                        }
+                        State::Reading => {
+                            ui.label("Đang đọc bài viết…");
+                        }
+                        State::ReadFailed(error) => {
+                            ui.colored_label(ERROR, error);
+                            if ui.button("Thử đọc lại").clicked() {
+                                item.state = State::Pending;
+                            }
+                        }
+                        State::Finished { detail, failed } => {
+                            if *failed {
+                                ui.colored_label(ERROR, detail);
+                                if ui.button("Thử tải lại").clicked() {
+                                    item.state = State::Ready;
+                                }
+                            } else {
+                                ui.label(detail);
+                            }
+                        }
+                        State::Ready | State::Stopped(_) => {
+                            if let State::Stopped(detail) = &item.state {
+                                ui.label(detail);
+                            }
+                            let label = item
+                                .mirror()
+                                .map(|mirror| {
+                                    format!("{} · {} tệp", mirror.label, mirror.parts.len())
+                                })
+                                .unwrap_or_else(|| "Không có FuckingFast · Chọn nguồn".into());
+                            let mut selected = item.selected;
+                            let source_label = ui.label("Nguồn tải");
+                            egui::ComboBox::from_id_salt("queued-source")
+                                .width(ui.available_width().min(360.0))
+                                .selected_text(label)
+                                .show_ui(ui, |ui| {
+                                    for (index, mirror) in item.mirrors.iter().enumerate() {
+                                        ui.selectable_value(
+                                            &mut selected,
+                                            Some(index),
+                                            format!(
+                                                "{} · {} tệp",
+                                                mirror.label,
+                                                mirror.parts.len()
+                                            ),
+                                        );
+                                    }
+                                })
+                                .response
+                                .labelled_by(source_label.id);
+                            if selected != item.selected {
+                                item.select(selected);
+                            }
+                        }
+                        State::Downloading => {
+                            if let Some(mirror) = item.mirror() {
+                                ui.label(format!("Đang tải · {}", mirror.label));
+                            }
+                            if let Some(progress) = &self.progress {
+                                draw_progress(ui, progress, true, self.estimate.speed);
+                                let remaining = self.estimate.remaining(progress, item.size_hint);
+                                let eta = remaining
+                                    .and_then(|bytes| format_eta(bytes, self.estimate.speed));
+                                if progress.status.is_none() {
+                                    ui.label(
+                                        eta.map(|time| format!("Cả bài còn khoảng {time}"))
+                                            .unwrap_or_else(|| {
+                                                "Đang ước lượng thời gian cho cả bài…".into()
+                                            }),
+                                    );
+                                    if waiting {
+                                        let eta = remaining.zip(waiting_bytes).and_then(
+                                            |(current, upcoming)| {
+                                                format_eta(
+                                                    current.saturating_add(upcoming),
+                                                    self.estimate.speed,
+                                                )
+                                            },
+                                        );
+                                        ui.label(
+                                            eta.map(|time| {
+                                                format!("Cả hàng đợi còn khoảng {time}")
+                                            })
+                                            .unwrap_or_else(|| {
+                                                "Đang ước lượng thời gian cho cả hàng đợi…".into()
+                                            }),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                });
+            });
+        }
+        if let Some(index) = remove {
+            self.items.remove(index);
+        }
+    }
     #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
     fn draw_update(&mut self, ui: &mut egui::Ui, downloading: bool) {
         match &self.update {
@@ -503,6 +608,10 @@ impl eframe::App for Desktop {
 
 fn remaining_time(progress: &Progress, speed: f64) -> Option<String> {
     let remaining = progress.total?.checked_sub(progress.bytes)?;
+    format_eta(remaining, speed)
+}
+
+fn format_eta(remaining: u64, speed: f64) -> Option<String> {
     if remaining == 0 || !speed.is_finite() || speed <= 0.0 {
         return None;
     }
@@ -557,12 +666,97 @@ fn draw_progress(ui: &mut egui::Ui, progress: &Progress, active: bool, estimate_
 mod tests {
     use super::*;
 
+    #[test]
+    fn loads_multiple_links_defaults_to_fuckingfast_and_drains_the_queue_in_order() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        use std::time::Instant;
+
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", server.local_addr().unwrap());
+        let worker = thread::spawn(move || {
+            for expected in [
+                "/first",
+                "/second",
+                "/file-first/test.rar",
+                "/file-second/test.rar",
+            ] {
+                let (mut socket, _) = server.accept().unwrap();
+                let mut request = String::new();
+                BufReader::new(&socket).read_line(&mut request).unwrap();
+                assert_eq!(request.split_whitespace().nth(1), Some(expected));
+                let (mime, body) = if let Some(slug) = expected
+                    .strip_prefix('/')
+                    .filter(|slug| !slug.contains('/'))
+                {
+                    (
+                        "text/html",
+                        format!(
+                            r#"<h1 class="entry-title">{slug}</h1>
+                        <div class="entry-content"><p>Repack Size: <strong>20 MB</strong></p>
+                        <h3>Download Mirrors (Direct Links)</h3>
+                        <a href="/list">Filehoster: DataNodes</a><a href="/file-{slug}/test.rar">test.rar</a>
+                        <a href="/list">Filehoster: FuckingFast</a><a href="/other-{slug}/test.rar">test.rar</a></div>"#
+                        ),
+                    )
+                } else {
+                    (
+                        "application/octet-stream",
+                        format!("test archive {expected}"),
+                    )
+                };
+                write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            }
+        });
+
+        let folder = tempfile::tempdir().unwrap();
+        let context = egui::Context::default();
+        let mut desktop = Desktop::default();
+        desktop.input = format!("{base}/first\n{base}/second");
+        desktop.folder = Some(folder.path().to_owned());
+        desktop.add_input(&context);
+        let refresh_until = |desktop: &mut Desktop, done: fn(&Desktop) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !done(desktop) {
+                assert!(
+                    Instant::now() < deadline,
+                    "queue did not reach the expected state"
+                );
+                desktop.refresh(&context);
+                thread::sleep(Duration::from_millis(5));
+            }
+        };
+        refresh_until(&mut desktop, |desktop| {
+            desktop
+                .items
+                .iter()
+                .all(|item| matches!(item.state, State::Ready))
+        });
+        for item in &mut desktop.items {
+            assert_eq!(item.mirror().unwrap().host, DEFAULT_HOST);
+            item.select(Some(0)); // Exercise the same queue with local HTTP fixtures.
+        }
+        desktop.start_download(&context);
+        refresh_until(&mut desktop, |desktop| {
+            !desktop.running && desktop.download.is_none()
+        });
+        for item in &desktop.items {
+            assert!(matches!(item.state, State::Finished { failed: false, .. }));
+            let file = item.directory.as_ref().unwrap().join("test.rar");
+            let expected = format!("test archive /file-{}/test.rar", item.title);
+            assert_eq!(std::fs::read_to_string(file).unwrap(), expected);
+        }
+        assert_ne!(desktop.items[0].directory, desktop.items[1].directory);
+        worker.join().unwrap();
+    }
+
     #[cfg(target_os = "windows")]
     #[test]
     #[ignore = "opens the native desktop and uses a live FuckingFast mirror"]
     fn main_window_survives_start_and_stop_of_browser_download() {
         use std::cell::RefCell;
         use std::rc::Rc;
+        use std::time::Instant;
         use winit::platform::windows::EventLoopBuilderExtWindows;
 
         struct SmokeApp {
@@ -589,7 +783,17 @@ mod tests {
                 let outcome = if self.started.elapsed() > Duration::from_secs(90) {
                     Some(Err("Timed out waiting for a real browser download".into()))
                 } else if self.desktop.download.is_none() {
-                    let message = self.desktop.message.as_ref().map(|(text, _)| text);
+                    let message = self
+                        .desktop
+                        .items
+                        .first()
+                        .and_then(|item| match &item.state {
+                            State::Stopped(message)
+                            | State::Finished {
+                                detail: message, ..
+                            } => Some(message),
+                            _ => None,
+                        });
                     Some(
                         if self.requested_stop
                             && message.is_some_and(|text| text.starts_with("Đã dừng."))
@@ -615,13 +819,14 @@ mod tests {
 
         let input = std::env::var("GETLINK_LIVE_URL").unwrap();
         let client = downloads::client().unwrap();
-        let groups = mirrors::load_mirrors(&client, Url::parse(&input).unwrap()).unwrap();
-        let mut mirror = groups
+        let mut article = mirrors::load_article(&client, Url::parse(&input).unwrap()).unwrap();
+        let mut mirror = std::mem::take(&mut article.mirrors)
             .into_iter()
             .find(|group| group.host.eq_ignore_ascii_case("FuckingFast"))
             .unwrap();
         let sample = mirror.parts.pop().unwrap();
         mirror.parts = vec![sample];
+        article.mirrors.push(mirror);
         let folder = tempfile::tempdir().unwrap();
         let path = folder.path().to_owned();
         let outcome = Rc::new(RefCell::new(None));
@@ -638,8 +843,8 @@ mod tests {
             options,
             Box::new(move |context| {
                 let mut desktop = Desktop::default();
-                desktop.input = input;
-                desktop.mirrors.push(mirror);
+                queue::add_urls(&mut desktop.items, &input);
+                desktop.items[0].set_article(article);
                 desktop.folder = Some(path);
                 desktop.start_download(&context.egui_ctx);
                 Ok(Box::new(SmokeApp {

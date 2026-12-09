@@ -404,7 +404,7 @@ mod tests {
         let destination = std::env::var_os("GETLINK_LIVE_DESTINATION").unwrap();
         let folder = Path::new(&destination);
         let client = client().unwrap();
-        let groups = mirrors::load_mirrors(&client, url).unwrap();
+        let groups = mirrors::load_article(&client, url).unwrap().mirrors;
         let group = groups
             .iter()
             .find(|group| group.host.eq_ignore_ascii_case(&host))

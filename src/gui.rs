@@ -6,6 +6,7 @@ mod desktop;
 mod downloads;
 mod mirrors;
 mod privatebin;
+mod queue;
 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
 mod updater;
 

@@ -14,6 +14,9 @@ static ARCHIVE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\.(?:rar|zip|7z|r\d{2}|z\d{2}|\d{3})$").unwrap());
 static PASTE_URL: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"https?://[^\s<>"`\[\]()]+"#).unwrap());
+static REPACK_SIZE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\bRepack Size:\s*([0-9]+(?:\.[0-9]+)?)\s*(KB|MB|GB|TB)\s*$").unwrap()
+});
 
 #[derive(Clone, Debug)]
 pub struct Part {
@@ -27,6 +30,39 @@ pub struct Mirror {
     pub label: String,
     pub parts: Vec<Part>,
     paste: Option<Url>,
+}
+
+pub struct Article {
+    pub title: String,
+    pub mirrors: Vec<Mirror>,
+    pub size_hint: Option<u64>,
+}
+
+fn article_details(html: &str) -> (String, Option<u64>) {
+    let document = Html::parse_document(html);
+    let title = document
+        .select(&Selector::parse("h1.entry-title").unwrap())
+        .next()
+        .map(|heading| heading.text().collect::<String>().trim().to_owned())
+        .unwrap_or_default();
+    let sizes = Selector::parse(".entry-content p").unwrap();
+    let mut matches = document.select(&sizes).filter_map(|element| {
+        let text = element.text().collect::<String>();
+        let groups = REPACK_SIZE.captures(&text)?;
+        let size = groups[1].parse::<f64>().ok()?;
+        let power = match &groups[2].to_ascii_uppercase()[..] {
+            "KB" => 1,
+            "MB" => 2,
+            "GB" => 3,
+            _ => 4,
+        };
+        let bytes = size * 1024_f64.powi(power);
+        (bytes.is_finite() && bytes >= 1.0 && bytes < u64::MAX as f64).then_some(bytes as u64)
+    });
+    let size_hint = matches
+        .next()
+        .filter(|first| matches.all(|size| *first == size));
+    (title, size_hint)
 }
 
 pub fn is_http(url: &Url) -> bool {
@@ -103,7 +139,7 @@ fn parse_mirrors(html: &str, page: &Url) -> Vec<Mirror> {
     mirrors
 }
 
-pub fn load_mirrors(client: &Client, url: Url) -> Result<Vec<Mirror>, Box<dyn Error>> {
+pub fn load_article(client: &Client, url: Url) -> Result<Article, Box<dyn Error>> {
     let response = client.get(url).send()?.error_for_status()?;
     let page = response.url().clone();
     let mut html = String::new();
@@ -147,12 +183,32 @@ pub fn load_mirrors(client: &Client, url: Url) -> Result<Vec<Mirror>, Box<dyn Er
             mirror.label = format!("{} · Bộ {number}", mirror.host);
         }
     }
-    Ok(mirrors)
+    let (title, size_hint) = article_details(&html);
+    Ok(Article {
+        title,
+        mirrors,
+        size_hint,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_uses_an_unambiguous_size_hint() {
+        let meta = |size| {
+            format!(
+                r#"<h1 class="entry-title">Game</h1><div class="entry-content"><p>Repack Size: <strong>{size}</strong></p></div>"#
+            )
+        };
+        assert_eq!(
+            article_details(&meta("2.5 GB")),
+            ("Game".into(), Some(2_684_354_560))
+        );
+        assert_eq!(article_details(&meta("from 1.2 GB")).1, None);
+        assert_eq!(article_details(&meta("2.5–4.1 GB")).1, None);
+    }
 
     #[test]
     fn direct_mirrors_keep_duplicate_hosts_and_ignore_torrents() {
