@@ -10,6 +10,8 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, Button, Color32, FontId, RichText, TextStyle};
 use reqwest::Url;
 
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+use crate::updater;
 use crate::{
     downloads::{self, Progress, Summary},
     mirrors::{self, Mirror},
@@ -46,7 +48,14 @@ pub fn run() -> eframe::Result {
                     .text_styles
                     .insert(TextStyle::Button, FontId::proportional(15.0));
             });
-            Ok(Box::new(Desktop::default()))
+            let desktop = Desktop::default();
+            #[cfg(all(target_os = "windows", target_arch = "x86_64", not(debug_assertions)))]
+            let desktop = {
+                let mut desktop = desktop;
+                desktop.update = UpdateState::checking(ctx);
+                desktop
+            };
+            Ok(Box::new(desktop))
         }),
     )
 }
@@ -64,6 +73,43 @@ struct DownloadJob {
     cancel: Arc<AtomicBool>,
 }
 
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+#[derive(Default)]
+enum UpdateState {
+    #[default]
+    Idle,
+    Checking(Receiver<Result<Option<updater::Update>, String>>),
+    Ready(updater::Update),
+    Failed(String),
+}
+
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+impl UpdateState {
+    fn checking(ctx: &egui::Context) -> Self {
+        let (send, receive) = mpsc::channel();
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let _ = send.send(updater::check().map_err(|error| error.to_string()));
+            ctx.request_repaint();
+        });
+        Self::Checking(receive)
+    }
+
+    fn refresh(&mut self) {
+        if let Self::Checking(receive) = self {
+            *self = match receive.try_recv() {
+                Ok(Ok(Some(update))) => Self::Ready(update),
+                Ok(Ok(None)) => Self::Idle,
+                Ok(Err(error)) => Self::Failed(error),
+                Err(TryRecvError::Disconnected) => {
+                    Self::Failed("Kiểm tra bản cập nhật bị gián đoạn.".into())
+                }
+                Err(TryRecvError::Empty) => return,
+            };
+        }
+    }
+}
+
 #[derive(Default)]
 struct Desktop {
     input: String,
@@ -75,11 +121,17 @@ struct Desktop {
     folder: Option<PathBuf>,
     download: Option<DownloadJob>,
     progress: Option<Progress>,
+    estimate_speed: f64,
     message: Option<(String, bool)>,
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    update: UpdateState,
 }
 
 impl Desktop {
     fn refresh(&mut self, ctx: &egui::Context) {
+        #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+        self.update.refresh();
+
         if let Some(lookup) = &self.lookup {
             match lookup.try_recv() {
                 Ok(result) => {
@@ -111,7 +163,21 @@ impl Desktop {
             let mut finished = false;
             loop {
                 match job.events.try_recv() {
-                    Ok(DownloadEvent::Progress(progress)) => self.progress = Some(progress),
+                    Ok(DownloadEvent::Progress(progress)) => {
+                        let speed = progress.bytes_per_second;
+                        self.estimate_speed = if speed > 0.0
+                            && self.estimate_speed > 0.0
+                            && self
+                                .progress
+                                .as_ref()
+                                .is_some_and(|previous| previous.current == progress.current)
+                        {
+                            self.estimate_speed * 0.75 + speed * 0.25
+                        } else {
+                            speed
+                        };
+                        self.progress = Some(progress);
+                    }
                     Ok(DownloadEvent::Finished(summary)) => {
                         self.finish(summary);
                         finished = true;
@@ -206,6 +272,7 @@ impl Desktop {
             cancel: Arc::clone(&cancel),
         });
         self.progress = None;
+        self.estimate_speed = 0.0;
         self.message = None;
         let ctx = ctx.clone();
         thread::spawn(move || {
@@ -251,7 +318,10 @@ impl Desktop {
     fn draw(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         let downloading = self.download.is_some();
-        ui.heading(RichText::new("Tải các part").size(26.0).strong());
+        ui.horizontal(|ui| {
+            ui.heading(RichText::new("Tải các part").size(26.0).strong());
+            ui.label(RichText::new(concat!("v", env!("CARGO_PKG_VERSION"))).weak());
+        });
         ui.add_space(12.0);
         let url_label = ui.label(RichText::new("URL bài viết").strong());
         let input = ui
@@ -357,7 +427,7 @@ impl Desktop {
 
         if let Some(progress) = &self.progress {
             ui.add_space(8.0);
-            draw_progress(ui, progress, downloading);
+            draw_progress(ui, progress, downloading, self.estimate_speed);
         }
         if let Some((message, error)) = &self.message {
             ui.add_space(4.0);
@@ -367,6 +437,40 @@ impl Desktop {
                 ui.label(message);
             }
         }
+        #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+        self.draw_update(ui, downloading);
+    }
+
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    fn draw_update(&mut self, ui: &mut egui::Ui, downloading: bool) {
+        match &self.update {
+            UpdateState::Ready(update) => {
+                ui.add_space(8.0);
+                ui.separator();
+                ui.label(format!(
+                    "Getlink {} đã tải xong và sẽ cài khi bạn đóng ứng dụng.",
+                    update.version
+                ));
+                if ui
+                    .add_enabled(!downloading, Button::new("Khởi động lại để cập nhật"))
+                    .clicked()
+                    && let UpdateState::Ready(update) = std::mem::take(&mut self.update)
+                {
+                    match update.install(true) {
+                        Ok(()) => ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close),
+                        Err(error) => self.update = UpdateState::Failed(error.to_string()),
+                    }
+                }
+            }
+            UpdateState::Failed(error) => {
+                ui.add_space(8.0);
+                ui.label("Chưa thể cập nhật Getlink.").on_hover_text(error);
+                if ui.button("Kiểm tra lại").clicked() {
+                    self.update = UpdateState::checking(ui.ctx());
+                }
+            }
+            UpdateState::Idle | UpdateState::Checking(_) => {}
+        }
     }
 }
 
@@ -374,6 +478,10 @@ impl Drop for Desktop {
     fn drop(&mut self) {
         if let Some(download) = &self.download {
             download.cancel.store(true, Ordering::Relaxed);
+        }
+        #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+        if let UpdateState::Ready(update) = std::mem::take(&mut self.update) {
+            let _ = update.install(false);
         }
     }
 }
@@ -393,7 +501,22 @@ impl eframe::App for Desktop {
     }
 }
 
-fn draw_progress(ui: &mut egui::Ui, progress: &Progress, active: bool) {
+fn remaining_time(progress: &Progress, speed: f64) -> Option<String> {
+    let remaining = progress.total?.checked_sub(progress.bytes)?;
+    if remaining == 0 || !speed.is_finite() || speed <= 0.0 {
+        return None;
+    }
+    let seconds = Duration::try_from_secs_f64((remaining as f64 / speed).ceil())
+        .ok()?
+        .as_secs();
+    Some(match seconds {
+        0..=59 => format!("{seconds} giây"),
+        60..=3599 => format!("{} phút {:02} giây", seconds / 60, seconds % 60),
+        _ => format!("{} giờ {:02} phút", seconds / 3600, (seconds % 3600) / 60),
+    })
+}
+
+fn draw_progress(ui: &mut egui::Ui, progress: &Progress, active: bool, estimate_speed: f64) {
     const MIB: f64 = 1_048_576.0;
     ui.horizontal(|ui| {
         ui.label(RichText::new(format!("Tệp {}/{}", progress.current, progress.count)).strong());
@@ -413,6 +536,12 @@ fn draw_progress(ui: &mut egui::Ui, progress: &Progress, active: bool) {
                 .fill(BLUE)
                 .show_percentage(),
         );
+        if active && progress.bytes < total {
+            let eta = remaining_time(progress, estimate_speed)
+                .map(|remaining| format!("Còn khoảng {remaining} cho part này"))
+                .unwrap_or_else(|| "Đang ước lượng thời gian cho part này…".into());
+            ui.label(eta);
+        }
     } else if active {
         if let Some(status) = progress.status {
             ui.label(status);
@@ -546,6 +675,7 @@ mod tests {
                     status: None,
                 },
                 true,
+                1_572_864.0,
             );
         });
         let labels: Vec<_> = output
@@ -559,6 +689,7 @@ mod tests {
         assert!(labels.contains(&"Tệp 2/3"));
         assert!(labels.contains(&"1.50 MiB/s"));
         assert!(labels.contains(&"50%"));
+        assert!(labels.contains(&"Còn khoảng 2 giây cho part này"));
         output.drop_without_applying_deltas();
     }
 }
