@@ -44,6 +44,7 @@ const HOST: &str = "fuckingfast.co";
 const FILE_HOST: &str = "dl.fuckingfast.co";
 const POLL: Duration = Duration::from_millis(450);
 const CLICK_DELAY: Duration = Duration::from_secs(12);
+const REOPEN_DELAY: Duration = Duration::from_secs(35);
 const VERIFICATION_DELAY: Duration = Duration::from_secs(4);
 const PAGE_TIMEOUT: Duration = Duration::from_secs(300);
 
@@ -254,12 +255,45 @@ enum Step {
     Missing,
 }
 
+enum StartAction {
+    Wait,
+    Click(f64, f64),
+    Reopen,
+    TimedOut,
+}
+
+#[derive(Default)]
+struct StartAttempts {
+    clicks: u8,
+    last_click: Option<Instant>,
+    reopened: bool,
+}
+
+impl StartAttempts {
+    fn action(&self, now: Instant, button: Option<(f64, f64)>) -> StartAction {
+        let elapsed = self.last_click.map(|time| now.duration_since(time));
+        if elapsed.is_some_and(|elapsed| elapsed >= REOPEN_DELAY) {
+            return if self.reopened {
+                StartAction::TimedOut
+            } else {
+                StartAction::Reopen
+            };
+        }
+        if let Some((x, y)) = button
+            && self.clicks < 2
+            && elapsed.is_none_or(|elapsed| elapsed >= CLICK_DELAY)
+        {
+            return StartAction::Click(x, y);
+        }
+        StartAction::Wait
+    }
+}
+
 struct ActivePart {
     task: Rc<FileTask>,
     opened: Instant,
     last_poll: Instant,
-    last_click: Option<Instant>,
-    attempts: u8,
+    start_attempts: StartAttempts,
     verification_since: Option<Instant>,
     probe: Option<Receiver<serde_json::Value>>,
     operation: Option<ICoreWebView2DownloadOperation>,
@@ -283,8 +317,7 @@ impl ActivePart {
         Ok(Self {
             opened: now,
             last_poll: now,
-            last_click: None,
-            attempts: 0,
+            start_attempts: StartAttempts::default(),
             verification_since: None,
             probe: Default::default(),
             operation: None,
@@ -347,16 +380,20 @@ impl ActivePart {
                 Ok(value) => Some(value),
                 Err(TryRecvError::Empty) => {
                     self.probe = Some(receiver);
-                    return Ok(Step::Waiting);
+                    None
                 }
                 Err(TryRecvError::Disconnected) => None,
             }
         } else {
             None
         };
+        let mut button = None;
         if let Some(probe) = probe {
             if probe == "verify" {
                 self.verification_since.get_or_insert_with(Instant::now);
+                // A human verification can take longer than the automatic start retries.
+                self.start_attempts.clicks = 0;
+                self.start_attempts.last_click = None;
             } else {
                 self.verification_since = None;
             }
@@ -368,19 +405,39 @@ impl ActivePart {
                     Some("Đang chờ xác minh Cloudflare trong cửa sổ trình duyệt…");
             } else if probe.is_array() {
                 self.progress.status = Some("Đang chờ trình duyệt bắt đầu tải…");
-                if self.attempts < 2
-                    && self
-                        .last_click
-                        .is_none_or(|time| time.elapsed() >= CLICK_DELAY)
-                    && let (Some(x), Some(y)) = (probe[0].as_f64(), probe[1].as_f64())
-                {
-                    click_download(core, x, y)?;
-                    self.attempts += 1;
-                    self.last_click = Some(Instant::now());
-                }
+                button = probe[0].as_f64().zip(probe[1].as_f64());
             } else {
                 self.progress.status = Some("Đang mở trang tải trong trình duyệt…");
             }
+        }
+        if self.verification_since.is_none() {
+            let now = Instant::now();
+            match self.start_attempts.action(now, button) {
+                StartAction::Wait => {}
+                StartAction::Click(x, y) => {
+                    click_download(core, x, y)?;
+                    self.start_attempts.clicks += 1;
+                    self.start_attempts.last_click = Some(now);
+                }
+                StartAction::Reopen => {
+                    self.reopen(core, view)?;
+                    self.start_attempts = StartAttempts {
+                        reopened: true,
+                        ..Default::default()
+                    };
+                    self.probe = None;
+                    self.progress.status = Some("Đang mở lại trang tải trong trình duyệt…");
+                    return Ok(Step::Waiting);
+                }
+                StartAction::TimedOut => {
+                    return Err(
+                        "Trình duyệt chưa bắt đầu tải sau khi Getlink đã mở lại trang.".into(),
+                    );
+                }
+            }
+        }
+        if self.probe.is_some() {
+            return Ok(Step::Waiting);
         }
         let (send, receive) = mpsc::channel();
         let script = PAGE_PROBE.replace("__PART_ID__", &serde_json::to_string(&self.task.id)?);
@@ -389,6 +446,21 @@ impl ActivePart {
         })?;
         self.probe = Some(receive);
         Ok(Step::Waiting)
+    }
+
+    fn reopen(&self, core: &ICoreWebView2, view: &WebView) -> Result<(), Box<dyn Error>> {
+        let mut source = PWSTR::null();
+        unsafe { core.Source(&mut source)? };
+        let current = Url::parse(&CoTaskMemPWSTR::from(source).to_string()).ok();
+        unsafe { core.Stop()? };
+        if current.is_some_and(|url| {
+            url.origin() == self.task.part.url.origin() && url.path() == self.task.part.url.path()
+        }) {
+            unsafe { core.Reload()? };
+        } else {
+            view.load_url(self.task.part.url.as_str())?;
+        }
+        Ok(())
     }
 
     fn show_verification(&self) -> bool {
@@ -532,6 +604,48 @@ pub fn download_all(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reopens_an_unresponsive_download_page_once() {
+        let now = Instant::now();
+        let button = Some((10.0, 20.0));
+        let mut attempts = StartAttempts::default();
+        assert!(matches!(
+            attempts.action(now, button),
+            StartAction::Click(..)
+        ));
+        attempts.clicks = 1;
+        attempts.last_click = Some(now);
+        assert!(matches!(attempts.action(now, button), StartAction::Wait));
+        assert!(matches!(
+            attempts.action(now + CLICK_DELAY, button),
+            StartAction::Click(..)
+        ));
+        attempts.clicks = 2;
+        attempts.last_click = Some(now + CLICK_DELAY);
+        let deadline = now + CLICK_DELAY + REOPEN_DELAY;
+        assert!(matches!(
+            attempts.action(deadline, None),
+            StartAction::Reopen
+        ));
+        let reopened = StartAttempts {
+            reopened: true,
+            ..Default::default()
+        };
+        assert!(matches!(
+            reopened.action(deadline, button),
+            StartAction::Click(..)
+        ));
+        let retried = StartAttempts {
+            clicks: 1,
+            last_click: Some(deadline),
+            ..reopened
+        };
+        assert!(matches!(
+            retried.action(deadline + REOPEN_DELAY, None),
+            StartAction::TimedOut
+        ));
+    }
 
     #[test]
     fn commits_validated_parts_without_replacing_existing_destination() {
