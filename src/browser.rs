@@ -35,7 +35,7 @@ use wry::{
 };
 
 use crate::{
-    downloads::{Plan, Progress, Summary, safe_name},
+    downloads::{Plan, Progress, Summary, read_prefix, safe_name},
     mirrors::Part,
     resume,
 };
@@ -78,10 +78,19 @@ impl FileTask {
         })
     }
 
-    fn finish(&self, expected: Option<u64>) -> Result<(), Box<dyn Error>> {
+    fn finish(&self, expected: Option<u64>) -> Result<bool, Box<dyn Error>> {
         validate_file(&self.staging, expected, &self.name)?;
-        tempfile::TempPath::try_from_path(&self.staging)?.persist_noclobber(&self.target)?;
-        Ok(())
+        let mut file = File::open(&self.staging)?;
+        let total = file.metadata()?.len();
+        let mut prefix = [0; resume::PREFIX_BYTES];
+        let length = read_prefix(&mut file, &mut prefix)?;
+        drop(file);
+        let existing = resume::check_existing(&self.target, total, &prefix[..length])?;
+        Ok(resume::install(
+            tempfile::TempPath::try_from_path(&self.staging)?,
+            &self.target,
+            existing,
+        )?)
     }
 }
 
@@ -152,13 +161,19 @@ fn accept_download(
         return Ok(None);
     }
 
-    if task.target.try_exists()? {
-        let expected = transfer_progress(&operation)?.1;
-        if expected.is_some() && validate_file(&task.target, expected, &task.name).is_ok() {
+    if task.target.try_exists()?
+        && let Some(expected) = transfer_progress(&operation)?.1
+    {
+        let file = task.target.symlink_metadata()?;
+        if !file.is_file() || file.len() > expected {
+            return Err(resume::conflict(&task.target).into());
+        }
+        if file.len() == expected {
+            validate_file(&task.target, Some(expected), &task.name)
+                .map_err(|_| resume::conflict(&task.target))?;
             unsafe { args.SetCancel(true)? };
             return Ok(Some(Starting::Existing));
         }
-        return Err(format!("Đã có tệp cùng tên: {}", task.target.display()).into());
     }
 
     unsafe {
@@ -317,8 +332,11 @@ impl ActivePart {
                 unsafe { operation.InterruptReason(&mut reason)? };
                 return Err(format!("Trình duyệt dừng tải (mã WebView2 {}).", reason.0).into());
             }
-            self.task.finish(total.or(Some(bytes)))?;
-            return Ok(Step::Complete);
+            return Ok(if self.task.finish(total.or(Some(bytes)))? {
+                Step::Complete
+            } else {
+                Step::Existing
+            });
         }
 
         if self.opened.elapsed() >= PAGE_TIMEOUT {
@@ -561,5 +579,22 @@ mod tests {
 
         std::fs::write(path, b"Rar!\x1a\x07\x00").unwrap();
         assert!(!resume::is_complete(folder.path(), &part));
+    }
+
+    #[test]
+    fn finalizes_a_browser_transfer_over_a_matching_partial_archive() {
+        let folder = tempfile::tempdir().unwrap();
+        let temporary = tempfile::tempdir_in(folder.path()).unwrap();
+        let part = Part {
+            url: Url::parse("https://fuckingfast.co/test123#game.part01.rar").unwrap(),
+            name: Some("game.part01.rar".into()),
+        };
+        let task = FileTask::new(&part, folder.path(), temporary.path()).unwrap();
+        let payload = b"Rar!\x1a\x07\x00complete archive";
+        std::fs::write(&task.target, &payload[..8]).unwrap();
+        std::fs::write(&task.staging, payload).unwrap();
+        assert!(task.finish(Some(payload.len() as u64)).unwrap());
+        assert!(!task.staging.exists());
+        assert_eq!(std::fs::read(&task.target).unwrap(), payload);
     }
 }

@@ -86,7 +86,11 @@ impl Item {
     pub fn finish(&mut self, summary: Summary) {
         let available = summary.completed + summary.existing;
         if !summary.cancelled && summary.first_error.is_none() {
-            self.state = State::Finished(format!("Hoàn tất {available} tệp."));
+            let mut detail = format!("Hoàn tất {available} tệp.");
+            if summary.existing > 0 {
+                detail.push_str(&format!(" Đã bỏ qua {} tệp có sẵn.", summary.existing));
+            }
+            self.state = State::Finished(detail);
             return;
         }
         let mut detail = "Đã dừng.".to_owned();

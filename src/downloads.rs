@@ -1,5 +1,4 @@
 use std::error::Error;
-use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -299,7 +298,7 @@ pub(crate) fn safe_name(name: &str) -> Result<&str, Box<dyn Error>> {
     Ok(name)
 }
 
-fn read_prefix(reader: &mut impl Read, buffer: &mut [u8]) -> io::Result<usize> {
+pub(crate) fn read_prefix(reader: &mut impl Read, buffer: &mut [u8]) -> io::Result<usize> {
     let mut offset = 0;
     while offset < buffer.len() {
         let len = reader.read(&mut buffer[offset..])?;
@@ -329,28 +328,22 @@ fn copy_part(
     progress.total = response.content_length();
     report(progress);
 
-    let mut buffer = vec![0; 128 * 1024];
-    let prefix_len = read_prefix(&mut response, &mut buffer[..1024])?;
-    let prefix = &buffer[..prefix_len];
+    let mut prefix = [0; resume::PREFIX_BYTES];
+    let prefix_len = read_prefix(&mut response, &mut prefix)?;
+    let prefix = &prefix[..prefix_len];
     let sniff = String::from_utf8_lossy(prefix)
         .trim_start()
         .to_ascii_lowercase();
     if prefix_len == 0 || sniff.starts_with('<') || sniff.starts_with("{\"") {
         return Err("Máy chủ trả về nội dung lỗi thay cho tệp nén.".into());
     }
-    if let Some(total) = progress.total
-        && target.is_file()
-    {
-        let mut existing = File::open(&target)?;
-        let mut existing_prefix = vec![0; prefix_len];
-        if existing.metadata()?.len() == total
-            && read_prefix(&mut existing, &mut existing_prefix)? == prefix_len
-            && existing_prefix == prefix
-        {
-            let _ = resume::record(folder, part, &progress.name);
-            return Ok(false);
-        }
-        return Err(format!("Đã có tệp khác cùng tên: {}", target.display()).into());
+    let existing = progress
+        .total
+        .map(|total| resume::check_existing(&target, total, prefix))
+        .transpose()?;
+    if matches!(existing, Some(resume::Existing::Complete)) {
+        let _ = resume::record(folder, part, &progress.name);
+        return Ok(false);
     }
     let mut temp = tempfile::Builder::new()
         .prefix(".getlink-")
@@ -358,6 +351,7 @@ fn copy_part(
         .tempfile_in(folder)?;
     temp.write_all(prefix)?;
     progress.bytes = prefix_len as u64;
+    let mut buffer = vec![0; 128 * 1024];
     let mut sample_at = Instant::now();
     let mut sample_bytes = 0;
     loop {
@@ -381,12 +375,15 @@ fn copy_part(
     if progress.total.is_some_and(|total| total != progress.bytes) {
         return Err("Tệp tải về chưa đủ dung lượng máy chủ thông báo.".into());
     }
+    let existing = match existing {
+        Some(existing) => existing,
+        None => resume::check_existing(&target, progress.bytes, prefix)?,
+    };
     temp.as_file().sync_all()?;
-    temp.persist_noclobber(target)
-        .map_err(|error| error.error)?;
+    let installed = resume::install(temp.into_temp_path(), &target, existing)?;
     let _ = resume::record(folder, part, &progress.name);
     report(progress);
-    Ok(true)
+    Ok(installed)
 }
 
 fn download_all(
@@ -647,6 +644,67 @@ mod tests {
             let target = folder.path().join(part.name.as_ref().unwrap());
             assert_eq!(fs::read(target).unwrap(), payload(index + 1));
         }
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn skips_legacy_complete_files_and_recovers_only_matching_partial_files() {
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = Url::parse(&format!("http://{}/", server.local_addr().unwrap())).unwrap();
+        let payload = [42; 2048];
+        let worker = std::thread::spawn(move || {
+            for (expected, sent) in [("/1", 2048), ("/2", 1024), ("/2", 2048), ("/3", 2048)] {
+                let (mut socket, _) = server.accept().unwrap();
+                let mut request = String::new();
+                BufReader::new(&socket).read_line(&mut request).unwrap();
+                assert_eq!(request.split_whitespace().nth(1), Some(expected));
+                socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 2048\r\nConnection: close\r\n\r\n").unwrap();
+                let _ = socket.write_all(&payload[..sent]);
+            }
+        });
+        let folder = tempfile::tempdir().unwrap();
+        let parts: Vec<_> = (1..=3)
+            .map(|number| Part {
+                url: base.join(&number.to_string()).unwrap(),
+                name: Some(format!("game.part{number}.rar")),
+            })
+            .collect();
+        let complete = folder.path().join("game.part1.rar");
+        let partial = folder.path().join("game.part2.rar");
+        let conflicting = folder.path().join("game.part3.rar");
+        fs::write(&complete, payload).unwrap();
+        fs::write(&partial, &payload[..100]).unwrap();
+        fs::write(&conflicting, b"different content").unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let first = download_mirror("DataNodes", &parts, folder.path(), &cancel, |_| {});
+        assert_eq!(first.existing, 1);
+        assert_eq!(first.next, Some(2));
+        assert!(first.first_error.is_some());
+        assert_eq!(fs::read(&partial).unwrap(), &payload[..100]);
+
+        let retry = download_mirror("DataNodes", &parts, folder.path(), &cancel, |_| {});
+        assert_eq!(retry.existing, 1);
+        assert_eq!(retry.completed, 1);
+        assert_eq!(retry.next, Some(3));
+        assert!(retry.first_error.unwrap().contains("tệp khác cùng tên"));
+        assert_eq!(fs::read(&complete).unwrap(), payload);
+        assert_eq!(fs::read(&partial).unwrap(), payload);
+        assert_eq!(fs::read(conflicting).unwrap(), b"different content");
+        let backup = fs::read_dir(folder.path())
+            .unwrap()
+            .map(Result::unwrap)
+            .find(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".getlink-incomplete-")
+            })
+            .unwrap();
+        assert_eq!(
+            fs::read(backup.path().join(partial.file_name().unwrap())).unwrap(),
+            &payload[..100]
+        );
         worker.join().unwrap();
     }
 }
