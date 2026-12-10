@@ -24,9 +24,12 @@ use webview2_com::{
     Microsoft::Web::WebView2::Win32::{
         COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON, COREWEBVIEW2_DOWNLOAD_STATE,
         COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED, COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS,
-        ICoreWebView2, ICoreWebView2_4, ICoreWebView2DownloadOperation,
-        ICoreWebView2DownloadStartingEventArgs,
+        COREWEBVIEW2_PERMISSION_KIND, COREWEBVIEW2_PERMISSION_KIND_MULTIPLE_AUTOMATIC_DOWNLOADS,
+        COREWEBVIEW2_PERMISSION_STATE_ALLOW, ICoreWebView2, ICoreWebView2_4,
+        ICoreWebView2DownloadOperation, ICoreWebView2DownloadStartingEventArgs,
+        ICoreWebView2PermissionRequestedEventArgs3,
     },
+    PermissionRequestedEventHandler,
 };
 use windows_core::{HSTRING, Interface, PWSTR};
 use wry::{
@@ -44,9 +47,10 @@ const HOST: &str = "fuckingfast.co";
 const FILE_HOST: &str = "dl.fuckingfast.co";
 const POLL: Duration = Duration::from_millis(450);
 const CLICK_DELAY: Duration = Duration::from_secs(12);
-const REOPEN_DELAY: Duration = Duration::from_secs(35);
+const REOPEN_DELAY: Duration = Duration::from_secs(15);
+const START_TIMEOUT: Duration = Duration::from_secs(60);
 const VERIFICATION_DELAY: Duration = Duration::from_secs(4);
-const PAGE_TIMEOUT: Duration = Duration::from_secs(300);
+const VERIFICATION_TIMEOUT: Duration = Duration::from_secs(300);
 
 struct FileTask {
     part: Part,
@@ -106,6 +110,38 @@ struct DownloadSlot {
     task: Option<Rc<FileTask>>,
     started: bool,
     result: Option<Starting>,
+}
+
+fn install_download_permission_handler(
+    core: &ICoreWebView2,
+    slot: Rc<RefCell<DownloadSlot>>,
+) -> windows_core::Result<()> {
+    let handler = PermissionRequestedEventHandler::create(Box::new(move |_, args| {
+        let pending = {
+            let slot = slot.borrow();
+            slot.task.is_some() && !slot.started
+        };
+        if let Some(args) = args
+            && pending
+        {
+            let mut kind = COREWEBVIEW2_PERMISSION_KIND::default();
+            unsafe { args.PermissionKind(&mut kind)? };
+            if kind == COREWEBVIEW2_PERMISSION_KIND_MULTIPLE_AUTOMATIC_DOWNLOADS {
+                let mut uri = PWSTR::null();
+                unsafe { args.Uri(&mut uri)? };
+                if Url::parse(&CoTaskMemPWSTR::from(uri).to_string())
+                    .is_ok_and(is_download_permission_origin)
+                {
+                    if let Ok(request) = args.cast::<ICoreWebView2PermissionRequestedEventArgs3>() {
+                        unsafe { request.SetSavesInProfile(false)? };
+                    }
+                    unsafe { args.SetState(COREWEBVIEW2_PERMISSION_STATE_ALLOW)? };
+                }
+            }
+        }
+        Ok(())
+    }));
+    unsafe { core.add_PermissionRequested(&handler, &mut Default::default()) }
 }
 
 fn install_download_handler(
@@ -188,6 +224,10 @@ fn allowed_file_url(url: &Url) -> bool {
     url.scheme() == "https" && matches!(url.host_str(), Some(HOST | FILE_HOST))
 }
 
+fn is_download_permission_origin(url: Url) -> bool {
+    url.port().is_none() && allowed_file_url(&url)
+}
+
 fn validate_file(path: &Path, expected: Option<u64>, name: &str) -> io::Result<()> {
     let mut file = File::open(path)?;
     let length = file.metadata()?.len();
@@ -228,24 +268,65 @@ const PAGE_PROBE: &str = r#"(() => {
     if (location.pathname.split('/').filter(Boolean).at(-1) !== __PART_ID__) return null;
     const button = [...document.querySelectorAll('a, button')].find(el =>
         el.textContent.trim().toUpperCase() === 'DOWNLOAD' && !el.matches(':disabled,[aria-disabled="true"]') && el.getClientRects().length);
-    if (!button) return /file (not found|unavailable)|file (was |has been )?(deleted|removed)/i.test(document.title + ' ' + (document.body?.innerText ?? '').slice(0, 1200)) ? 'missing' : null;
+    if (!button) return /file (not found|unavailable)|file (was |has been )?(deleted|removed)/i.test(document.title + ' ' + (document.body?.innerText ?? '').slice(0, 1200)) ? 'missing' : 'opening';
     button.scrollIntoView({block: 'center'});
     const bounds = button.getBoundingClientRect();
     const x = bounds.x + bounds.width / 2, y = bounds.y + bounds.height / 2;
-    return button.contains(document.elementFromPoint(x, y)) ? [x, y] : null;
+    return button.contains(document.elementFromPoint(x, y)) ? [x, y] : 'opening';
 })()"#;
 
-fn click_download(core: &ICoreWebView2, x: f64, y: f64) -> windows_core::Result<()> {
+fn dispatch_mouse(
+    core: &ICoreWebView2,
+    x: f64,
+    y: f64,
+    phase: &str,
+) -> windows_core::Result<Receiver<windows_core::Result<()>>> {
     let method = HSTRING::from("Input.dispatchMouseEvent");
-    for phase in ["mousePressed", "mouseReleased"] {
-        let payload = HSTRING::from(
-            serde_json::json!({"type": phase, "x": x, "y": y, "button": "left", "clickCount": 1})
-                .to_string(),
-        );
-        let callback = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(|_, _| Ok(())));
-        unsafe { core.CallDevToolsProtocolMethod(&method, &payload, &callback)? };
+    let payload = HSTRING::from(
+        serde_json::json!({"type": phase, "x": x, "y": y, "button": "left", "clickCount": 1})
+            .to_string(),
+    );
+    let (send, reply) = mpsc::channel();
+    let callback =
+        CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |status, _| {
+            let _ = send.send(status);
+            Ok(())
+        }));
+    unsafe { core.CallDevToolsProtocolMethod(&method, &payload, &callback)? };
+    Ok(reply)
+}
+
+enum DownloadClick {
+    Press(f64, f64, Receiver<windows_core::Result<()>>),
+    Release(Receiver<windows_core::Result<()>>),
+}
+
+impl DownloadClick {
+    fn poll(self, core: &ICoreWebView2) -> Result<Option<Self>, Box<dyn Error>> {
+        let reply = match &self {
+            Self::Press(_, _, reply) | Self::Release(reply) => reply,
+        };
+        match reply.try_recv() {
+            Err(TryRecvError::Empty) => return Ok(Some(self)),
+            Err(TryRecvError::Disconnected) => {
+                return Err("WebView2 không xác nhận cú bấm tải.".into());
+            }
+            Ok(Err(error)) => {
+                return Err(format!("WebView2 không thực hiện được cú bấm tải: {error}").into());
+            }
+            Ok(Ok(())) => {}
+        }
+        // WebView2 may process two asynchronous CDP input calls out of order.
+        if let Self::Press(x, y, _) = self {
+            return Ok(Some(Self::Release(dispatch_mouse(
+                core,
+                x,
+                y,
+                "mouseReleased",
+            )?)));
+        }
+        Ok(None)
     }
-    Ok(())
 }
 
 enum Step {
@@ -289,12 +370,44 @@ impl StartAttempts {
     }
 }
 
+#[derive(Clone, Copy)]
+enum StartWait {
+    Download(Instant),
+    Verification(Instant),
+}
+
+impl StartWait {
+    fn observe(&mut self, now: Instant, verification: bool) {
+        match (*self, verification) {
+            (Self::Download(_), true) => *self = Self::Verification(now),
+            (Self::Verification(_), false) => *self = Self::Download(now),
+            _ => {}
+        }
+    }
+
+    fn timeout(self, now: Instant) -> Option<&'static str> {
+        let (since, limit, message) = match self {
+            Self::Download(since) => (
+                since,
+                START_TIMEOUT,
+                "Trình duyệt chưa bắt đầu tải sau 60 giây.",
+            ),
+            Self::Verification(since) => (
+                since,
+                VERIFICATION_TIMEOUT,
+                "Đã hết 5 phút chờ xác minh Cloudflare.",
+            ),
+        };
+        (now.duration_since(since) >= limit).then_some(message)
+    }
+}
+
 struct ActivePart {
     task: Rc<FileTask>,
-    opened: Instant,
+    start_wait: StartWait,
     last_poll: Instant,
     start_attempts: StartAttempts,
-    verification_since: Option<Instant>,
+    click: Option<DownloadClick>,
     probe: Option<Receiver<serde_json::Value>>,
     operation: Option<ICoreWebView2DownloadOperation>,
     progress: Progress,
@@ -315,10 +428,10 @@ impl ActivePart {
         view.load_url(task.part.url.as_str())?;
         let now = Instant::now();
         Ok(Self {
-            opened: now,
+            start_wait: StartWait::Download(now),
             last_poll: now,
             start_attempts: StartAttempts::default(),
-            verification_since: None,
+            click: None,
             probe: Default::default(),
             operation: None,
             progress: Progress {
@@ -348,7 +461,6 @@ impl ActivePart {
             }
         }
         if let Some(operation) = &self.operation {
-            self.verification_since = None;
             let (bytes, total) = transfer_progress(operation)?;
             self.progress.total = total;
             self.progress.status = None;
@@ -372,9 +484,7 @@ impl ActivePart {
             });
         }
 
-        if self.opened.elapsed() >= PAGE_TIMEOUT {
-            return Err("Trình duyệt chưa bắt đầu tải sau 5 phút.".into());
-        }
+        let now = self.last_poll;
         let probe = if let Some(receiver) = self.probe.take() {
             match receiver.try_recv() {
                 Ok(value) => Some(value),
@@ -389,13 +499,13 @@ impl ActivePart {
         };
         let mut button = None;
         if let Some(probe) = probe {
+            if !probe.is_null() {
+                self.start_wait.observe(now, probe == "verify");
+            }
             if probe == "verify" {
-                self.verification_since.get_or_insert_with(Instant::now);
-                // A human verification can take longer than the automatic start retries.
                 self.start_attempts.clicks = 0;
                 self.start_attempts.last_click = None;
-            } else {
-                self.verification_since = None;
+                self.click = None;
             }
             if probe == "missing" {
                 return Ok(Step::Missing);
@@ -410,12 +520,22 @@ impl ActivePart {
                 self.progress.status = Some("Đang mở trang tải trong trình duyệt…");
             }
         }
-        if self.verification_since.is_none() {
-            let now = Instant::now();
+        if let Some(error) = self.start_wait.timeout(now) {
+            return Err(error.into());
+        }
+        if let StartWait::Download(_) = self.start_wait {
+            if let Some(click) = self.click.take() {
+                self.click = click.poll(core)?;
+            }
+            let button = button.filter(|_| self.click.is_none());
             match self.start_attempts.action(now, button) {
                 StartAction::Wait => {}
                 StartAction::Click(x, y) => {
-                    click_download(core, x, y)?;
+                    self.click = Some(DownloadClick::Press(
+                        x,
+                        y,
+                        dispatch_mouse(core, x, y, "mousePressed")?,
+                    ));
                     self.start_attempts.clicks += 1;
                     self.start_attempts.last_click = Some(now);
                 }
@@ -426,6 +546,7 @@ impl ActivePart {
                         ..Default::default()
                     };
                     self.probe = None;
+                    self.click = None;
                     self.progress.status = Some("Đang mở lại trang tải trong trình duyệt…");
                     return Ok(Step::Waiting);
                 }
@@ -464,8 +585,8 @@ impl ActivePart {
     }
 
     fn show_verification(&self) -> bool {
-        self.verification_since
-            .is_some_and(|since| since.elapsed() >= VERIFICATION_DELAY)
+        self.operation.is_none()
+            && matches!(self.start_wait, StartWait::Verification(since) if since.elapsed() >= VERIFICATION_DELAY)
     }
 
     fn cancel(&self) {
@@ -525,6 +646,7 @@ pub fn download_all(
         .map_err(|error| format!("Không mở được trình duyệt WebView2: {error}"))?;
     let core = unsafe { view.controller().CoreWebView2()? };
     let slot = Rc::new(RefCell::new(DownloadSlot::default()));
+    install_download_permission_handler(&core, slot.clone())?;
     install_download_handler(&core, slot.clone())?;
 
     let start = |number, part| -> Result<ActivePart, Box<dyn Error>> {
@@ -606,6 +728,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn automatic_download_permission_is_limited_to_the_mirror_origins() {
+        for (url, expected) in [
+            ("https://fuckingfast.co/", true),
+            ("https://dl.fuckingfast.co/", true),
+            ("http://fuckingfast.co/", false),
+            ("https://fuckingfast.co:444/", false),
+            ("https://fuckingfast.co.example.com/", false),
+            ("https://challenges.cloudflare.com/", false),
+        ] {
+            assert_eq!(
+                is_download_permission_origin(Url::parse(url).unwrap()),
+                expected,
+                "{url}"
+            );
+        }
+    }
+
+    #[test]
     fn reopens_an_unresponsive_download_page_once() {
         let now = Instant::now();
         let button = Some((10.0, 20.0));
@@ -645,6 +785,34 @@ mod tests {
             retried.action(deadline + REOPEN_DELAY, None),
             StartAction::TimedOut
         ));
+    }
+
+    #[test]
+    fn gives_download_start_and_cloudflare_their_own_deadlines() {
+        let now = Instant::now();
+        let mut wait = StartWait::Download(now);
+        let first_minute = now + Duration::from_secs(60);
+        assert!(wait.timeout(first_minute - POLL).is_none());
+        assert_eq!(
+            wait.timeout(first_minute),
+            Some("Trình duyệt chưa bắt đầu tải sau 60 giây.")
+        );
+
+        let verification = now + Duration::from_secs(55);
+        wait.observe(verification, true);
+        wait.observe(first_minute, true);
+        let verification_deadline = verification + Duration::from_secs(300);
+        assert!(wait.timeout(verification_deadline - POLL).is_none());
+        assert_eq!(
+            wait.timeout(verification_deadline),
+            Some("Đã hết 5 phút chờ xác minh Cloudflare.")
+        );
+
+        let verified = verification + Duration::from_secs(180);
+        wait.observe(verified, false);
+        wait.observe(verified + Duration::from_secs(30), false);
+        assert!(wait.timeout(verified + Duration::from_secs(59)).is_none());
+        assert!(wait.timeout(verified + Duration::from_secs(60)).is_some());
     }
 
     #[test]
