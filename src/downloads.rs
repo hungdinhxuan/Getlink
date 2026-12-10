@@ -12,7 +12,10 @@ use reqwest::{
 };
 use scraper::{Html, Selector};
 
-use crate::mirrors::{self, Part};
+use crate::{
+    mirrors::{self, Part},
+    resume,
+};
 
 #[derive(Clone, Debug, Default)]
 pub struct Progress {
@@ -29,9 +32,15 @@ pub struct Progress {
 pub struct Summary {
     pub completed: usize,
     pub existing: usize,
-    pub unavailable: usize,
+    pub total: usize,
+    pub next: Option<usize>,
     pub first_error: Option<String>,
     pub cancelled: bool,
+}
+
+pub struct Plan<'a> {
+    pub count: usize,
+    pub pending: Vec<(usize, &'a Part)>,
 }
 
 pub fn client() -> Result<Client, reqwest::Error> {
@@ -48,12 +57,47 @@ pub fn download_mirror(
     folder: &Path,
     cancel: &AtomicBool,
     report: impl FnMut(&Progress),
-) -> Result<Summary, Box<dyn Error>> {
-    if host.eq_ignore_ascii_case("FuckingFast") {
+) -> Summary {
+    let mut summary = Summary {
+        total: parts.len(),
+        next: (!parts.is_empty()).then_some(1),
+        ..Default::default()
+    };
+    let result = (|| -> Result<(), Box<dyn Error>> {
+        std::fs::create_dir_all(folder)?;
+        let pending: Vec<_> = parts
+            .iter()
+            .enumerate()
+            .filter(|(_, part)| !resume::is_complete(folder, part))
+            .map(|(index, part)| (index + 1, part))
+            .collect();
+        summary.existing = parts.len() - pending.len();
+        summary.next = pending.first().map(|&(number, _)| number);
+        if pending.is_empty() {
+            return Ok(());
+        }
+        if cancel.load(Ordering::Relaxed) {
+            summary.cancelled = true;
+            return Ok(());
+        }
+        let plan = Plan {
+            count: parts.len(),
+            pending,
+        };
         #[cfg(target_os = "windows")]
-        return crate::browser::download_all(parts, folder, cancel, report);
+        if host.eq_ignore_ascii_case("FuckingFast") {
+            return crate::browser::download_all(plan, folder, cancel, &mut summary, report);
+        }
+        let _ = host;
+        download_all(&client()?, plan, folder, cancel, &mut summary, report)
+    })();
+    if let Err(error) = result {
+        summary.cancelled = cancel.load(Ordering::Relaxed);
+        if !summary.cancelled {
+            summary.first_error = Some(error.to_string());
+        }
     }
-    Ok(download_all(&client()?, parts, folder, cancel, report))
+    summary
 }
 
 fn checked(response: Response, step: &str) -> Result<Option<Response>, Box<dyn Error>> {
@@ -303,6 +347,7 @@ fn copy_part(
             && read_prefix(&mut existing, &mut existing_prefix)? == prefix_len
             && existing_prefix == prefix
         {
+            let _ = resume::record(folder, part, &progress.name);
             return Ok(false);
         }
         return Err(format!("Đã có tệp khác cùng tên: {}", target.display()).into());
@@ -339,53 +384,42 @@ fn copy_part(
     temp.as_file().sync_all()?;
     temp.persist_noclobber(target)
         .map_err(|error| error.error)?;
+    let _ = resume::record(folder, part, &progress.name);
     report(progress);
     Ok(true)
 }
 
-pub fn download_all(
+fn download_all(
     client: &Client,
-    parts: &[Part],
+    plan: Plan<'_>,
     folder: &Path,
     cancel: &AtomicBool,
+    summary: &mut Summary,
     mut report: impl FnMut(&Progress),
-) -> Summary {
-    let mut summary = Summary::default();
-    for (index, part) in parts.iter().enumerate() {
+) -> Result<(), Box<dyn Error>> {
+    for (number, part) in plan.pending {
+        summary.next = Some(number);
         if cancel.load(Ordering::Relaxed) {
             summary.cancelled = true;
-            break;
+            return Ok(());
         }
         let mut progress = Progress {
-            current: index + 1,
-            count: parts.len(),
+            current: number,
+            count: plan.count,
             name: part.name.clone().unwrap_or_default(),
             ..Progress::default()
         };
         report(&progress);
-        let result = open_part(client, part).and_then(|response| {
-            let Some(response) = response else {
-                return Ok(None);
-            };
-            copy_part(response, folder, part, &mut progress, cancel, &mut report).map(Some)
-        });
-        match result {
-            Ok(Some(true)) => summary.completed += 1,
-            Ok(Some(false)) => summary.existing += 1,
-            Ok(None) => summary.unavailable += 1,
-            Err(error) => {
-                summary.cancelled = cancel.load(Ordering::Relaxed);
-                if !summary.cancelled {
-                    summary.first_error = Some(format!(
-                        "Tệp {}/{}: {error}",
-                        progress.current, progress.count
-                    ));
-                }
-                break;
-            }
+        let response =
+            open_part(client, part)?.ok_or("Máy chủ báo không tìm thấy tệp (HTTP 404/410).")?;
+        if copy_part(response, folder, part, &mut progress, cancel, &mut report)? {
+            summary.completed += 1;
+        } else {
+            summary.existing += 1;
         }
     }
-    summary
+    summary.next = None;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -445,10 +479,8 @@ mod tests {
                 println!("Second part receiving bytes: {}", progress.bytes);
                 cancel.store(true, Ordering::Relaxed);
             }
-        })
-        .unwrap();
+        });
         assert_eq!(result.first_error, None);
-        assert_eq!(result.unavailable, 0);
         if verify_next {
             assert_eq!(result.completed + result.existing, 1);
             assert!(result.cancelled);
@@ -458,14 +490,16 @@ mod tests {
     }
 
     #[test]
-    fn downloads_multiple_parts_via_public_link_and_skips_missing_parts() {
+    fn retries_from_missing_part_without_reopening_completed_links() {
         let server = TcpListener::bind("127.0.0.1:0").unwrap();
         let base = Url::parse(&format!("http://{}/", server.local_addr().unwrap())).unwrap();
         let worker = std::thread::spawn(move || {
-            for socket in server.incoming().take(4) {
-                let mut socket = socket.unwrap();
+            let mut first_missing = true;
+            for expected in ["/landing", "/one", "/missing", "/missing", "/two"] {
+                let (mut socket, _) = server.accept().unwrap();
                 let mut request = String::new();
                 BufReader::new(&socket).read_line(&mut request).unwrap();
+                assert_eq!(request.split_whitespace().nth(1), Some(expected));
                 let (status, mime, body): (_, _, &[u8]) =
                     match request.split_whitespace().nth(1).unwrap() {
                         "/landing" => (
@@ -475,7 +509,14 @@ mod tests {
                         ),
                         "/one" => ("200 OK", "application/octet-stream", b"Rar!\x1a\x07\x00one"),
                         "/two" => ("200 OK", "application/octet-stream", b"Rar!\x1a\x07\x00two"),
-                        "/missing" => ("404 Not Found", "text/html", b"Not found"),
+                        "/missing" if std::mem::replace(&mut first_missing, false) => {
+                            ("404 Not Found", "text/html", b"Not found")
+                        }
+                        "/missing" => (
+                            "200 OK",
+                            "application/octet-stream",
+                            b"Rar!\x1a\x07\x00found",
+                        ),
                         path => panic!("unexpected path {path}"),
                     };
                 write!(socket, "HTTP/1.1 {status}\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).unwrap();
@@ -488,13 +529,23 @@ mod tests {
             name: Some(format!("{path}.rar")),
         });
         let mut progress = Vec::new();
-        let client = Client::builder()
-            .no_proxy()
-            .timeout(Duration::from_secs(5))
-            .build()
-            .unwrap();
-        let summary = download_all(
-            &client,
+        let summary = download_mirror(
+            "DataNodes",
+            &parts,
+            folder.path(),
+            &AtomicBool::new(false),
+            |p| {
+                progress.push((p.current, p.bytes));
+            },
+        );
+        assert!(summary.first_error.unwrap().contains("HTTP 404/410"));
+        assert_eq!(summary.completed, 1);
+        assert_eq!(summary.next, Some(2));
+        assert!(progress.contains(&(2, 0)));
+        assert!(!folder.path().join("two.rar").exists());
+        progress.clear();
+        let summary = download_mirror(
+            "DataNodes",
             &parts,
             folder.path(),
             &AtomicBool::new(false),
@@ -504,8 +555,9 @@ mod tests {
         );
         assert_eq!(summary.first_error, None);
         assert_eq!(summary.completed, 2);
-        assert_eq!(summary.unavailable, 1);
-        assert!(progress.contains(&(2, 0)));
+        assert_eq!(summary.existing, 1);
+        assert_eq!(summary.next, None);
+        assert_eq!(progress.first(), Some(&(2, 0)));
         assert!(progress.contains(&(3, 10)));
         assert_eq!(
             fs::read(folder.path().join("landing.rar")).unwrap(),
@@ -515,7 +567,86 @@ mod tests {
             fs::read(folder.path().join("two.rar")).unwrap(),
             b"Rar!\x1a\x07\x00two"
         );
-        assert_eq!(fs::read_dir(folder.path()).unwrap().count(), 2);
+        assert!(folder.path().join("missing.rar").is_file());
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn resumes_interrupted_part_45_then_continues_at_46_after_pause() {
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = Url::parse(&format!("http://{}/", server.local_addr().unwrap())).unwrap();
+        let payload = |number: usize| {
+            let mut archive = vec![number as u8; 2048];
+            archive[..7].copy_from_slice(b"Rar!\x1a\x07\x00");
+            archive
+        };
+        let worker = std::thread::spawn(move || {
+            for (number, interrupted) in (1..=45)
+                .map(|number| (number, number == 45))
+                .chain((45..=76).map(|number| (number, false)))
+            {
+                let (mut socket, _) = server.accept().unwrap();
+                let mut request = String::new();
+                BufReader::new(&socket).read_line(&mut request).unwrap();
+                assert_eq!(
+                    request.split_whitespace().nth(1).unwrap(),
+                    format!("/{number}")
+                );
+                let size = 2048;
+                write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {size}\r\nConnection: close\r\n\r\n").unwrap();
+                let sent = if interrupted { 1024 } else { size };
+                socket.write_all(&payload(number)[..sent]).unwrap();
+            }
+        });
+        let folder = tempfile::tempdir().unwrap();
+        let parts: Vec<_> = (1..=76)
+            .map(|number| Part {
+                url: base.join(&number.to_string()).unwrap(),
+                name: Some(format!("game.part{number:02}.rar")),
+            })
+            .collect();
+        let cancel = AtomicBool::new(false);
+        let summary = download_mirror("DataNodes", &parts, folder.path(), &cancel, |_| {});
+        assert!(summary.first_error.is_some());
+        assert_eq!(summary.completed, 44);
+        assert_eq!(summary.next, Some(45));
+        assert!(!folder.path().join("game.part45.rar").exists());
+        assert!(fs::read_dir(folder.path()).unwrap().all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".part")
+        }));
+
+        let summary = download_mirror("DataNodes", &parts, folder.path(), &cancel, |progress| {
+            assert_eq!((progress.current, progress.count), (45, 76));
+            if progress.bytes == 2048 {
+                cancel.store(true, Ordering::Relaxed);
+            }
+        });
+        assert!(summary.cancelled);
+        assert_eq!(summary.completed + summary.existing, 45);
+        assert_eq!(summary.next, Some(46));
+
+        let mut first = None;
+        let summary = download_mirror(
+            "DataNodes",
+            &parts,
+            folder.path(),
+            &AtomicBool::new(false),
+            |progress| {
+                first.get_or_insert((progress.current, progress.count));
+            },
+        );
+        assert_eq!(first, Some((46, 76)));
+        assert_eq!(summary.first_error, None);
+        assert_eq!(summary.completed + summary.existing, 76);
+        assert_eq!(summary.next, None);
+        for (index, part) in parts.iter().enumerate() {
+            let target = folder.path().join(part.name.as_ref().unwrap());
+            assert_eq!(fs::read(target).unwrap(), payload(index + 1));
+        }
         worker.join().unwrap();
     }
 }

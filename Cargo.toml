@@ -1,6 +1,6 @@
 [package]
 name = "getlink"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 default-run = "getlink"
 
@@ -10,7 +10,7 @@ path = "src/gui.rs"
 required-features = ["desktop"]
 
 [features]
-desktop = ["dep:eframe", "dep:rfd", "dep:aes-gcm", "dep:base64", "dep:bs58", "dep:flate2", "dep:percent-encoding", "dep:regex", "dep:ring", "dep:serde_json", "dep:tempfile", "dep:tao", "dep:webview2-com", "dep:windows-core", "dep:wry", "reqwest/cookies", "reqwest/form", "reqwest/json"]
+desktop = ["dep:eframe", "dep:rfd", "dep:aes-gcm", "dep:base64", "dep:bs58", "dep:flate2", "dep:percent-encoding", "dep:regex", "dep:ring", "dep:serde", "dep:serde_json", "dep:tempfile", "dep:tao", "dep:webview2-com", "dep:windows-core", "dep:wry", "reqwest/cookies", "reqwest/form", "reqwest/json"]
 
 [dependencies]
 aes-gcm = { version = "0.10", optional = true }
@@ -25,6 +25,7 @@ reqwest = { version = "0.13", features = ["blocking"] }
 rfd = { version = "0.18", optional = true }
 ring = { version = "0.17", optional = true }
 scraper = "0.29"
+serde = { version = "1", optional = true, features = ["derive"] }
 serde_json = { version = "1", optional = true }
 tempfile = { version = "3", optional = true }
 

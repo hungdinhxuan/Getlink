@@ -35,8 +35,9 @@ use wry::{
 };
 
 use crate::{
-    downloads::{Progress, Summary, safe_name},
+    downloads::{Plan, Progress, Summary, safe_name},
     mirrors::Part,
+    resume,
 };
 
 const HOST: &str = "fuckingfast.co";
@@ -385,27 +386,24 @@ impl ActivePart {
 }
 
 pub fn download_all(
-    parts: &[Part],
+    plan: Plan<'_>,
     folder: &Path,
     cancel: &AtomicBool,
+    summary: &mut Summary,
     mut report: impl FnMut(&Progress),
-) -> Result<Summary, Box<dyn Error>> {
+) -> Result<(), Box<dyn Error>> {
     let folder = std::path::absolute(folder)?;
     let temporary = tempfile::Builder::new()
         .prefix(".getlink-browser-")
         .tempdir_in(&folder)?;
-    let tasks: Vec<_> = parts
-        .iter()
-        .map(|part| FileTask::new(part, &folder, temporary.path()).map(Rc::new))
-        .collect::<Result<_, _>>()?;
-    let mut summary = Summary::default();
-    if tasks.is_empty() {
-        return Ok(summary);
-    }
+    let mut pending = plan.pending.into_iter();
+    let Some((first, first_part)) = pending.next() else {
+        return Ok(());
+    };
     report(&Progress {
-        current: 1,
-        count: tasks.len(),
-        name: tasks[0].name.clone(),
+        current: first,
+        count: plan.count,
+        name: first_part.name.clone().unwrap_or_default(),
         status: Some("Đang khởi động trình duyệt…"),
         ..Default::default()
     });
@@ -439,9 +437,12 @@ pub fn download_all(
     let slot = Rc::new(RefCell::new(DownloadSlot::default()));
     install_download_handler(&core, slot.clone())?;
 
-    let mut index = 0;
+    let start = |number, part| -> Result<ActivePart, Box<dyn Error>> {
+        let task = Rc::new(FileTask::new(part, &folder, temporary.path())?);
+        Ok(ActivePart::new(task, number, plan.count, &slot, &view)?)
+    };
     let mut verification_visible = false;
-    let mut active = ActivePart::new(tasks[index].clone(), index + 1, tasks.len(), &slot, &view)?;
+    let mut active = start(first, first_part)?;
     report(&active.progress);
     events.run_return(|event, _, flow| {
         *flow = ControlFlow::WaitUntil(active.last_poll + POLL);
@@ -476,32 +477,38 @@ pub fn download_all(
             }
             Ok(Step::Complete) => summary.completed += 1,
             Ok(Step::Existing) => summary.existing += 1,
-            Ok(Step::Missing) => summary.unavailable += 1,
+            Ok(Step::Missing) => {
+                summary.first_error = Some("Máy chủ báo không tìm thấy tệp.".into());
+                *flow = ControlFlow::Exit;
+                return;
+            }
             Err(error) => {
                 active.cancel();
-                summary.first_error = Some(format!("Tệp {}/{}: {error}", index + 1, tasks.len()));
+                summary.first_error = Some(error.to_string());
                 *flow = ControlFlow::Exit;
                 return;
             }
         }
-        index += 1;
-        if index == tasks.len() {
+        let _ = resume::record(&folder, &active.task.part, &active.task.name);
+        let Some((number, part)) = pending.next() else {
+            summary.next = None;
             *flow = ControlFlow::Exit;
             return;
-        }
-        match ActivePart::new(tasks[index].clone(), index + 1, tasks.len(), &slot, &view) {
+        };
+        summary.next = Some(number);
+        match start(number, part) {
             Ok(next) => {
                 active = next;
                 report(&active.progress);
                 *flow = ControlFlow::WaitUntil(active.last_poll + POLL);
             }
             Err(error) => {
-                summary.first_error = Some(format!("Tệp {}/{}: {error}", index + 1, tasks.len()));
+                summary.first_error = Some(error.to_string());
                 *flow = ControlFlow::Exit;
             }
         }
     });
-    Ok(summary)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -528,5 +535,31 @@ mod tests {
         std::fs::write(&task.staging, b"Rar!\x1a\x07\x00different").unwrap();
         assert!(task.finish(None).is_err());
         assert_eq!(std::fs::read(&task.target).unwrap(), payload);
+    }
+
+    #[test]
+    fn an_already_complete_browser_mirror_needs_no_webview() {
+        let folder = tempfile::tempdir().unwrap();
+        let part = Part {
+            url: Url::parse("https://fuckingfast.co/test123#game.part01.rar").unwrap(),
+            name: Some("game.part01.rar".into()),
+        };
+        let name = part.name.as_deref().unwrap();
+        let path = folder.path().join(name);
+        std::fs::write(&path, b"Rar!\x1a\x07\x00test").unwrap();
+        resume::record(folder.path(), &part, name).unwrap();
+        let summary = crate::downloads::download_mirror(
+            "FuckingFast",
+            std::slice::from_ref(&part),
+            folder.path(),
+            &AtomicBool::new(false),
+            |_| panic!("a verified file should be skipped before opening WebView2"),
+        );
+        assert_eq!(summary.first_error, None);
+        assert_eq!(summary.existing, 1);
+        assert_eq!(summary.next, None);
+
+        std::fs::write(path, b"Rar!\x1a\x07\x00").unwrap();
+        assert!(!resume::is_complete(folder.path(), &part));
     }
 }

@@ -1,7 +1,12 @@
-use std::path::{Path, PathBuf};
+use std::{
+    fs::{self, File, OpenOptions},
+    io,
+    path::{Path, PathBuf},
+};
 
 use reqwest::Url;
 use ring::digest::{SHA256, digest};
+use serde::{Deserialize, Serialize};
 
 use crate::{
     downloads::{Progress, Summary},
@@ -15,8 +20,11 @@ pub enum State {
     Reading,
     Ready,
     Downloading,
-    Stopped(String),
-    Finished { detail: String, failed: bool },
+    Stopped {
+        detail: String,
+        error: Option<String>,
+    },
+    Finished(String),
     ReadFailed(String),
 }
 
@@ -28,6 +36,7 @@ pub struct Item {
     pub selected: Option<usize>,
     pub state: State,
     pub directory: Option<PathBuf>,
+    preferred_source: Option<String>,
 }
 
 impl Item {
@@ -45,6 +54,7 @@ impl Item {
             selected: None,
             state: State::Pending,
             directory: None,
+            preferred_source: None,
         }
     }
 
@@ -54,10 +64,13 @@ impl Item {
         }
         self.size_hint = article.size_hint;
         self.mirrors = article.mirrors;
-        self.selected = self
-            .mirrors
-            .iter()
-            .position(|mirror| mirror.host.eq_ignore_ascii_case(DEFAULT_HOST));
+        self.selected = self.mirrors.iter().position(|mirror| {
+            if let Some(label) = &self.preferred_source {
+                mirror.label.eq_ignore_ascii_case(label)
+            } else {
+                mirror.host.eq_ignore_ascii_case(DEFAULT_HOST)
+            }
+        });
         self.state = State::Ready;
     }
 
@@ -67,36 +80,34 @@ impl Item {
 
     pub fn is_eligible(&self) -> bool {
         matches!(self.state, State::Pending | State::Reading)
-            || matches!(self.state, State::Ready | State::Stopped(_)) && self.mirror().is_some()
+            || matches!(self.state, State::Ready | State::Stopped { .. }) && self.mirror().is_some()
     }
 
     pub fn finish(&mut self, summary: Summary) {
         let available = summary.completed + summary.existing;
-        if summary.cancelled {
-            self.state = State::Stopped(format!("Đã dừng. Có {available} tệp trong thư mục."));
+        if !summary.cancelled && summary.first_error.is_none() {
+            self.state = State::Finished(format!("Hoàn tất {available} tệp."));
             return;
         }
-        let failed = summary.first_error.is_some() || summary.unavailable > 0;
-        let mut detail = if failed {
-            format!("Có {available} tệp trong thư mục.")
-        } else {
-            format!("Hoàn tất {available} tệp.")
-        };
-        if summary.unavailable > 0 {
+        let mut detail = "Đã dừng.".to_owned();
+        if summary.total > 0 {
             detail.push_str(&format!(
-                " Máy chủ báo không tìm thấy {} tệp (HTTP 404/410).",
-                summary.unavailable
+                " Đã có {available}/{} tệp hoàn tất.",
+                summary.total,
             ));
         }
-        if let Some(error) = summary.first_error {
-            detail.push('\n');
-            detail.push_str(&error);
+        if let Some(next) = summary.next {
+            detail.push_str(&format!(" Tải tiếp từ tệp {next}/{}.", summary.total));
         }
-        self.state = State::Finished { detail, failed };
+        self.state = State::Stopped {
+            detail,
+            error: summary.first_error,
+        };
     }
 
     pub fn select(&mut self, selected: Option<usize>) {
         self.selected = selected;
+        self.preferred_source = self.mirror().map(|mirror| mirror.label.clone());
         self.state = State::Ready;
     }
 
@@ -130,6 +141,88 @@ impl Item {
                 root.join(format!("{slug}-{suffix}"))
             })
             .clone()
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+struct SavedQueue {
+    folder: Option<PathBuf>,
+    items: Vec<SavedItem>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct SavedItem {
+    url: String,
+    title: String,
+    source: Option<String>,
+    directory: Option<PathBuf>,
+    finished: Option<String>,
+}
+
+pub struct Store {
+    path: PathBuf,
+    _lock: File,
+}
+
+impl Store {
+    pub fn open(directory: &Path) -> io::Result<Self> {
+        fs::create_dir_all(directory)?;
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(directory.join("queue.lock"))?;
+        lock.try_lock().map_err(io::Error::other)?;
+        Ok(Self {
+            path: directory.join("queue.json"),
+            _lock: lock,
+        })
+    }
+
+    pub fn load(&self) -> io::Result<(Option<PathBuf>, Vec<Item>)> {
+        let file = match File::open(&self.path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok((None, Vec::new())),
+            Err(error) => return Err(error),
+        };
+        let saved: SavedQueue = serde_json::from_reader(file)?;
+        let items = saved
+            .items
+            .into_iter()
+            .filter_map(|saved| {
+                let url = Url::parse(&saved.url).ok().filter(mirrors::is_http)?;
+                let mut item = Item::new(url);
+                item.title = saved.title;
+                item.directory = saved.directory;
+                item.preferred_source = saved.source;
+                if let Some(detail) = saved.finished {
+                    item.state = State::Finished(detail);
+                }
+                Some(item)
+            })
+            .collect();
+        Ok((saved.folder, items))
+    }
+
+    pub fn save(&self, folder: Option<PathBuf>, items: &[Item]) -> io::Result<()> {
+        let items = items
+            .iter()
+            .map(|item| SavedItem {
+                url: item.url.to_string(),
+                title: item.title.clone(),
+                source: item
+                    .mirror()
+                    .map(|mirror| mirror.label.clone())
+                    .or_else(|| item.preferred_source.clone()),
+                directory: item.directory.clone(),
+                finished: match &item.state {
+                    State::Finished(detail) => Some(detail.clone()),
+                    _ => None,
+                },
+            })
+            .collect();
+        crate::resume::write_json(&self.path, &SavedQueue { folder, items })
     }
 }
 
@@ -265,6 +358,31 @@ mod tests {
         assert_eq!(added.invalid, ["invalid"]);
         assert_eq!(items[0].url.path(), "/a/");
         assert_eq!(items[1].url.path(), "/b/");
+    }
+
+    #[test]
+    fn restores_unfinished_articles_with_their_original_folders_and_sources() {
+        let state_dir = tempfile::tempdir().unwrap();
+        let root = state_dir.path().join("downloads");
+        let store = Store::open(state_dir.path()).unwrap();
+        let mut items = Vec::new();
+        add_urls(&mut items, "https://example.com/a/ https://example.com/b/");
+        items[0].state = State::Finished("Hoàn tất 10 tệp.".into());
+        items[1].state = State::Downloading;
+        items[1].preferred_source = Some("DataNodes · Bộ 2".into());
+        let target = items[1].destination(&root, true);
+        store.save(Some(root.clone()), &items).unwrap();
+        drop(store);
+
+        let store = Store::open(state_dir.path()).unwrap();
+        let (folder, mut restored) = store.load().unwrap();
+        assert_eq!(folder.as_ref(), Some(&root));
+        assert_eq!(restored[0].url, items[0].url);
+        assert!(matches!(restored[0].state, State::Finished(_)));
+        assert_eq!(restored[1].url, items[1].url);
+        assert!(matches!(restored[1].state, State::Pending));
+        assert_eq!(restored[1].preferred_source, items[1].preferred_source);
+        assert_eq!(restored[1].destination(&root, false), target);
     }
 
     #[test]

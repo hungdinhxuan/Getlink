@@ -48,7 +48,7 @@ pub fn run() -> eframe::Result {
                     .text_styles
                     .insert(TextStyle::Button, FontId::proportional(15.0));
             });
-            let desktop = Desktop::default();
+            let desktop = Desktop::with_saved_queue();
             #[cfg(all(target_os = "windows", target_arch = "x86_64", not(debug_assertions)))]
             let desktop = {
                 let mut desktop = desktop;
@@ -68,7 +68,6 @@ struct LookupJob {
 enum DownloadEvent {
     Progress(Progress),
     Finished(Summary),
-    Error(String),
 }
 
 struct DownloadJob {
@@ -125,11 +124,50 @@ struct Desktop {
     progress: Option<Progress>,
     estimate: Estimate,
     message: Option<(String, bool)>,
+    store: Option<queue::Store>,
     #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
     update: UpdateState,
 }
 
 impl Desktop {
+    fn with_saved_queue() -> Self {
+        let mut desktop = Self::default();
+        let data_dir = if cfg!(target_os = "windows") {
+            std::env::var_os("LOCALAPPDATA").map(|path| PathBuf::from(path).join("Getlink"))
+        } else {
+            std::env::var_os("XDG_STATE_HOME")
+                .map(PathBuf::from)
+                .or_else(|| {
+                    std::env::var_os("HOME").map(|path| PathBuf::from(path).join(".local/state"))
+                })
+                .map(|path| path.join("getlink"))
+        };
+        let restored = data_dir
+            .ok_or_else(|| std::io::Error::other("Thiếu thư mục dữ liệu ứng dụng."))
+            .and_then(|directory| desktop.restore_queue(&directory));
+        if let Err(error) = restored {
+            desktop.message = Some((format!("Không mở được hàng đợi đã lưu. {error}"), true));
+        }
+        desktop
+    }
+
+    fn restore_queue(&mut self, directory: &std::path::Path) -> std::io::Result<()> {
+        let store = queue::Store::open(directory)?;
+        let (folder, items) = store.load()?;
+        self.store = Some(store);
+        self.folder = folder;
+        self.items = items;
+        Ok(())
+    }
+
+    fn save_queue(&mut self) {
+        if let Some(store) = &self.store
+            && let Err(error) = store.save(self.folder.clone(), &self.items)
+        {
+            self.message = Some((format!("Không lưu được hàng đợi. {error}"), true));
+        }
+    }
+
     fn refresh(&mut self, ctx: &egui::Context) {
         #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
         self.update.refresh();
@@ -165,12 +203,6 @@ impl Desktop {
                         self.progress = Some(progress);
                     }
                     Ok(DownloadEvent::Finished(summary)) => break Some(summary),
-                    Ok(DownloadEvent::Error(error)) => {
-                        break Some(Summary {
-                            first_error: Some(error),
-                            ..Default::default()
-                        });
-                    }
                     Err(TryRecvError::Disconnected) => {
                         break Some(Summary {
                             first_error: Some("Tiến trình tải bị gián đoạn.".into()),
@@ -181,7 +213,7 @@ impl Desktop {
                 }
             };
             if let Some(summary) = summary {
-                if summary.cancelled {
+                if summary.cancelled || summary.first_error.is_some() {
                     self.running = false;
                 }
                 if let Some(item) = self.items.iter_mut().find(|item| item.url == job.url) {
@@ -190,6 +222,7 @@ impl Desktop {
                 if let Some(progress) = &mut self.progress {
                     progress.bytes_per_second = 0.0;
                 }
+                self.save_queue();
             } else {
                 self.download = Some(job);
             }
@@ -217,6 +250,9 @@ impl Desktop {
             ));
         }
         self.message = Some((messages.join(" "), !added.invalid.is_empty()));
+        if added.count > 0 {
+            self.save_queue();
+        }
         self.start_lookup(ctx);
     }
 
@@ -262,6 +298,7 @@ impl Desktop {
                 }
             }
             self.folder = Some(folder);
+            self.save_queue();
         }
     }
 
@@ -306,20 +343,15 @@ impl Desktop {
         });
         self.progress = None;
         self.estimate = Estimate::default();
+        self.save_queue();
         let ctx = ctx.clone();
         thread::spawn(move || {
             let report = |progress: &Progress| {
                 let _ = send.send(DownloadEvent::Progress(progress.clone()));
                 ctx.request_repaint();
             };
-            let result = std::fs::create_dir_all(&folder)
-                .map_err(|error| error.into())
-                .and_then(|()| downloads::download_mirror(&host, &parts, &folder, &cancel, report));
-            let finished = match result {
-                Ok(summary) => DownloadEvent::Finished(summary),
-                Err(error) => DownloadEvent::Error(error.to_string()),
-            };
-            let _ = send.send(finished);
+            let summary = downloads::download_mirror(&host, &parts, &folder, &cancel, report);
+            let _ = send.send(DownloadEvent::Finished(summary));
             ctx.request_repaint();
         });
     }
@@ -397,7 +429,16 @@ impl Desktop {
                 }
             }
         } else {
-            let button = Button::new(RichText::new("Tải hàng đợi").strong().color(Color32::WHITE))
+            let resume = self.items.iter().any(|item| {
+                item.is_eligible()
+                    && (item.directory.is_some() || matches!(item.state, State::Stopped { .. }))
+            });
+            let label = if resume {
+                "Tiếp tục tải"
+            } else {
+                "Tải hàng đợi"
+            };
+            let button = Button::new(RichText::new(label).strong().color(Color32::WHITE))
                 .fill(BLUE)
                 .min_size(egui::vec2(126.0, 44.0));
             let ready = !self.input.trim().is_empty() || self.items.iter().any(Item::is_eligible);
@@ -412,7 +453,7 @@ impl Desktop {
             let finished = self
                 .items
                 .iter()
-                .filter(|item| matches!(item.state, State::Finished { failed: false, .. }))
+                .filter(|item| matches!(item.state, State::Finished(_)))
                 .count();
             ui.heading(format!(
                 "Hàng đợi · {finished}/{} bài hoàn tất",
@@ -432,6 +473,7 @@ impl Desktop {
         let waiting = self.items.iter().any(Item::is_eligible);
         let waiting_bytes = queue::waiting_bytes(&self.items, self.estimate.typical_part());
         let mut remove = None;
+        let mut source_changed = false;
         for (index, item) in self.items.iter_mut().enumerate() {
             let downloading = active == Some(&item.url);
             ui.push_id(item.url.clone(), |ui| {
@@ -457,19 +499,15 @@ impl Desktop {
                                 item.state = State::Pending;
                             }
                         }
-                        State::Finished { detail, failed } => {
-                            if *failed {
-                                ui.colored_label(ERROR, detail);
-                                if ui.button("Thử tải lại").clicked() {
-                                    item.state = State::Ready;
-                                }
-                            } else {
-                                ui.label(detail);
-                            }
+                        State::Finished(detail) => {
+                            ui.label(detail);
                         }
-                        State::Ready | State::Stopped(_) => {
-                            if let State::Stopped(detail) = &item.state {
+                        State::Ready | State::Stopped { .. } => {
+                            if let State::Stopped { detail, error } = &item.state {
                                 ui.label(detail);
+                                if let Some(error) = error {
+                                    ui.colored_label(ERROR, error);
+                                }
                             }
                             let label = item
                                 .mirror()
@@ -499,6 +537,7 @@ impl Desktop {
                                 .labelled_by(source_label.id);
                             if selected != item.selected {
                                 item.select(selected);
+                                source_changed = true;
                             }
                         }
                         State::Downloading => {
@@ -544,6 +583,9 @@ impl Desktop {
         }
         if let Some(index) = remove {
             self.items.remove(index);
+        }
+        if remove.is_some() || source_changed {
+            self.save_queue();
         }
     }
     #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
@@ -667,35 +709,53 @@ mod tests {
     use super::*;
 
     #[test]
-    fn loads_multiple_links_defaults_to_fuckingfast_and_drains_the_queue_in_order() {
+    fn restores_multiple_links_after_closing_mid_download_and_resumes_in_order() {
         use std::io::{BufRead, BufReader, Write};
         use std::net::TcpListener;
         use std::time::Instant;
 
         let server = TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", server.local_addr().unwrap());
+        let (began_part, wait_for_part) = mpsc::channel();
+        let (closed_app, wait_for_close) = mpsc::channel();
         let worker = thread::spawn(move || {
-            for expected in [
-                "/first",
-                "/second",
-                "/file-first/test.rar",
-                "/file-second/test.rar",
+            for (expected, interrupted) in [
+                ("/first", false),
+                ("/second", false),
+                ("/file-first/test.rar", false),
+                ("/file-first/extra.rar", true),
+                ("/first", false),
+                ("/second", false),
+                ("/file-first/extra.rar", false),
+                ("/file-second/test.rar", false),
             ] {
                 let (mut socket, _) = server.accept().unwrap();
                 let mut request = String::new();
                 BufReader::new(&socket).read_line(&mut request).unwrap();
                 assert_eq!(request.split_whitespace().nth(1), Some(expected));
+                if interrupted {
+                    socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 4096\r\nConnection: close\r\n\r\n").unwrap();
+                    socket.write_all(&[1; 1024]).unwrap();
+                    began_part.send(()).unwrap();
+                    wait_for_close.recv_timeout(Duration::from_secs(5)).unwrap();
+                    continue;
+                }
                 let (mime, body) = if let Some(slug) = expected
                     .strip_prefix('/')
                     .filter(|slug| !slug.contains('/'))
                 {
+                    let extra = if slug == "first" {
+                        r#"<a href="/file-first/extra.rar">extra.rar</a>"#
+                    } else {
+                        ""
+                    };
                     (
                         "text/html",
                         format!(
                             r#"<h1 class="entry-title">{slug}</h1>
                         <div class="entry-content"><p>Repack Size: <strong>20 MB</strong></p>
                         <h3>Download Mirrors (Direct Links)</h3>
-                        <a href="/list">Filehoster: DataNodes</a><a href="/file-{slug}/test.rar">test.rar</a>
+                        <a href="/list">Filehoster: DataNodes</a><a href="/file-{slug}/test.rar">test.rar</a>{extra}
                         <a href="/list">Filehoster: FuckingFast</a><a href="/other-{slug}/test.rar">test.rar</a></div>"#
                         ),
                     )
@@ -710,8 +770,10 @@ mod tests {
         });
 
         let folder = tempfile::tempdir().unwrap();
+        let state_dir = tempfile::tempdir().unwrap();
         let context = egui::Context::default();
         let mut desktop = Desktop::default();
+        desktop.restore_queue(state_dir.path()).unwrap();
         desktop.input = format!("{base}/first\n{base}/second");
         desktop.folder = Some(folder.path().to_owned());
         desktop.add_input(&context);
@@ -737,11 +799,35 @@ mod tests {
             item.select(Some(0)); // Exercise the same queue with local HTTP fixtures.
         }
         desktop.start_download(&context);
+        wait_for_part.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(
+            matches!(&desktop.items[0].state, State::Downloading) && desktop.download.is_some()
+        );
+        assert!(matches!(desktop.items[1].state, State::Ready));
+        drop(desktop);
+        closed_app.send(()).unwrap();
+
+        let mut desktop = Desktop::default();
+        desktop.restore_queue(state_dir.path()).unwrap();
+        assert_eq!(desktop.folder.as_deref(), Some(folder.path()));
+        refresh_until(&mut desktop, |desktop| {
+            desktop
+                .items
+                .iter()
+                .all(|item| matches!(item.state, State::Ready))
+        });
+        assert!(
+            desktop
+                .items
+                .iter()
+                .all(|item| item.mirror().unwrap().host == "DataNodes")
+        );
+        desktop.start_download(&context);
         refresh_until(&mut desktop, |desktop| {
             !desktop.running && desktop.download.is_none()
         });
         for item in &desktop.items {
-            assert!(matches!(item.state, State::Finished { failed: false, .. }));
+            assert!(matches!(item.state, State::Finished(_)));
             let file = item.directory.as_ref().unwrap().join("test.rar");
             let expected = format!("test archive /file-{}/test.rar", item.title);
             assert_eq!(std::fs::read_to_string(file).unwrap(), expected);
@@ -788,10 +874,8 @@ mod tests {
                         .items
                         .first()
                         .and_then(|item| match &item.state {
-                            State::Stopped(message)
-                            | State::Finished {
-                                detail: message, ..
-                            } => Some(message),
+                            State::Stopped { detail, error } => error.as_ref().or(Some(detail)),
+                            State::Finished(detail) => Some(detail),
                             _ => None,
                         });
                     Some(
