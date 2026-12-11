@@ -25,11 +25,11 @@ use webview2_com::{
         COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON, COREWEBVIEW2_DOWNLOAD_STATE,
         COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED, COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS,
         COREWEBVIEW2_PERMISSION_KIND, COREWEBVIEW2_PERMISSION_KIND_MULTIPLE_AUTOMATIC_DOWNLOADS,
-        COREWEBVIEW2_PERMISSION_STATE_ALLOW, ICoreWebView2, ICoreWebView2_4,
+        COREWEBVIEW2_PERMISSION_STATE_ALLOW, ICoreWebView2, ICoreWebView2_2, ICoreWebView2_4,
         ICoreWebView2DownloadOperation, ICoreWebView2DownloadStartingEventArgs,
         ICoreWebView2PermissionRequestedEventArgs3,
     },
-    PermissionRequestedEventHandler,
+    PermissionRequestedEventHandler, WebResourceResponseReceivedEventHandler,
 };
 use windows_core::{HSTRING, Interface, PWSTR};
 use wry::{
@@ -38,7 +38,7 @@ use wry::{
 };
 
 use crate::{
-    downloads::{Plan, Progress, Summary, read_prefix, safe_name},
+    downloads::{Plan, Progress, Summary, content_disposition_name, read_prefix, safe_name},
     mirrors::Part,
     resume,
 };
@@ -47,10 +47,10 @@ const HOST: &str = "fuckingfast.co";
 const FILE_HOST: &str = "dl.fuckingfast.co";
 const POLL: Duration = Duration::from_millis(450);
 const CLICK_DELAY: Duration = Duration::from_secs(12);
-const REOPEN_DELAY: Duration = Duration::from_secs(15);
+const POPUP_RETRY_DELAY: Duration = Duration::from_secs(2);
+const MANUAL_START_DELAY: Duration = Duration::from_secs(15);
 const START_TIMEOUT: Duration = Duration::from_secs(60);
-const VERIFICATION_DELAY: Duration = Duration::from_secs(4);
-const VERIFICATION_TIMEOUT: Duration = Duration::from_secs(300);
+const USER_ACTION_TIMEOUT: Duration = Duration::from_secs(300);
 
 struct FileTask {
     part: Part,
@@ -110,6 +110,84 @@ struct DownloadSlot {
     task: Option<Rc<FileTask>>,
     started: bool,
     result: Option<Starting>,
+    mirror_response: Option<MirrorResponse>,
+    blocked_popup: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MirrorRequest {
+    FilePage,
+    DownloadAction,
+}
+
+impl MirrorRequest {
+    fn for_task(task: &FileTask, url: &Url) -> Option<Self> {
+        if url.origin() != task.part.url.origin() {
+            return None;
+        }
+        let path = url.path().trim_end_matches('/');
+        let file_path = path.strip_prefix("/f/");
+        if path == task.part.url.path() || file_path == Some(task.id.as_str()) {
+            Some(Self::FilePage)
+        } else if file_path.and_then(|path| path.strip_suffix("/go")) == Some(task.id.as_str()) {
+            Some(Self::DownloadAction)
+        } else {
+            None
+        }
+    }
+}
+
+enum MirrorResponse {
+    PageChallenge,
+    PageLoaded,
+    DownloadChallenge,
+}
+
+fn install_page_response_handler(
+    core: &ICoreWebView2,
+    slot: Rc<RefCell<DownloadSlot>>,
+) -> windows_core::Result<()> {
+    let core: ICoreWebView2_2 = core.cast()?;
+    let handler = WebResourceResponseReceivedEventHandler::create(Box::new(move |_, args| {
+        let mut slot = slot.borrow_mut();
+        let (Some(args), Some(task)) = (args, slot.task.as_ref().filter(|_| !slot.started)) else {
+            return Ok(());
+        };
+        let request = unsafe { args.Request()? };
+        let mut uri = PWSTR::null();
+        unsafe { request.Uri(&mut uri)? };
+        let url = Url::parse(&CoTaskMemPWSTR::from(uri).to_string());
+        let Some(kind) = url.ok().and_then(|url| MirrorRequest::for_task(task, &url)) else {
+            return Ok(());
+        };
+
+        let response = unsafe { args.Response()? };
+        let headers = unsafe { response.Headers()? };
+        let header = HSTRING::from("cf-mitigated");
+        let mut present = Default::default();
+        unsafe { headers.Contains(&header, &mut present)? };
+        let mut value = PWSTR::null();
+        if present.as_bool() {
+            unsafe { headers.GetHeader(&header, &mut value)? };
+        }
+        let challenged = CoTaskMemPWSTR::from(value)
+            .to_string()
+            .eq_ignore_ascii_case("challenge");
+        let mut status = 0;
+        unsafe { response.StatusCode(&mut status)? };
+        if let Some(response) = match (kind, challenged) {
+            (MirrorRequest::FilePage, true) => Some(MirrorResponse::PageChallenge),
+            (MirrorRequest::DownloadAction, true) => Some(MirrorResponse::DownloadChallenge),
+            (MirrorRequest::FilePage, false) if (200..300).contains(&status) || status == 304 => {
+                Some(MirrorResponse::PageLoaded)
+            }
+            _ => None,
+        } {
+            slot.mirror_response = Some(response);
+        }
+        Ok(())
+    }));
+    unsafe { core.add_WebResourceResponseReceived(&handler, &mut Default::default()) }
 }
 
 fn install_download_permission_handler(
@@ -190,11 +268,10 @@ fn accept_download(
     let mut file_path = PWSTR::null();
     unsafe { args.ResultFilePath(&mut file_path)? };
     let name = PathBuf::from(CoTaskMemPWSTR::from(file_path).to_string());
-    if !name
-        .file_name()
-        .and_then(|name| name.to_str())
-        .is_some_and(|name| name.eq_ignore_ascii_case(&task.name))
-    {
+    let mut disposition = PWSTR::null();
+    unsafe { operation.ContentDisposition(&mut disposition)? };
+    let disposition = CoTaskMemPWSTR::from(disposition).to_string();
+    if !matches_download_name(&task.name, &name, &disposition) {
         return Ok(None);
     }
 
@@ -218,6 +295,15 @@ fn accept_download(
         args.SetHandled(true)?;
     }
     Ok(Some(Starting::Transfer(operation)))
+}
+
+fn matches_download_name(expected: &str, suggested_path: &Path, disposition: &str) -> bool {
+    suggested_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case(expected))
+        // The suggested path may contain a numeric suffix when Downloads has a copy.
+        || content_disposition_name(disposition).is_some_and(|name| name.eq_ignore_ascii_case(expected))
 }
 
 fn allowed_file_url(url: &Url) -> bool {
@@ -261,14 +347,18 @@ fn transfer_progress(
 
 // Probe only the requested file page. Cloudflare pages are left for the browser or user.
 const PAGE_PROBE: &str = r#"(() => {
-    if (location.hostname !== 'fuckingfast.co') return null;
-    if (document.querySelector('#challenge-form') || /just a moment|verify.*human/i.test(document.title) ||
-        [...document.querySelectorAll('iframe[src*="challenges.cloudflare.com"]')].some(frame =>
+    if (location.protocol !== 'https:' || location.port ||
+        !['fuckingfast.co', 'dl.fuckingfast.co'].includes(location.hostname)) return null;
+    if (document.querySelector('#challenge-form, #challenge-error-text') || /just a moment|verify.*human/i.test(document.title) ||
+        [...document.querySelectorAll('iframe[src^="https://challenges.cloudflare.com/"]')].some(frame =>
             frame.getBoundingClientRect().width > 40 && getComputedStyle(frame).visibility === 'visible')) return 'verify';
-    if (location.pathname.split('/').filter(Boolean).at(-1) !== __PART_ID__) return null;
+    if (location.hostname !== 'fuckingfast.co' ||
+        !__PART_PATHS__.includes(location.pathname.replace(/\/+$/, ''))) return null;
     const button = [...document.querySelectorAll('a, button')].find(el =>
-        el.textContent.trim().toUpperCase() === 'DOWNLOAD' && !el.matches(':disabled,[aria-disabled="true"]') && el.getClientRects().length);
+        el.textContent.trim().toUpperCase() === 'DOWNLOAD' &&
+        !el.matches(':disabled,[aria-disabled="true"],.htmx-request') && el.getClientRects().length);
     if (!button) return /file (not found|unavailable)|file (was |has been )?(deleted|removed)/i.test(document.title + ' ' + (document.body?.innerText ?? '').slice(0, 1200)) ? 'missing' : 'opening';
+    if (!__AUTO_CLICK__) return 'ready';
     button.scrollIntoView({block: 'center'});
     const bounds = button.getBoundingClientRect();
     const x = bounds.x + bounds.width / 2, y = bounds.y + bounds.height / 2;
@@ -339,30 +429,32 @@ enum Step {
 enum StartAction {
     Wait,
     Click(f64, f64),
-    Reopen,
-    TimedOut,
+    ShowBrowser,
 }
 
 #[derive(Default)]
 struct StartAttempts {
     clicks: u8,
     last_click: Option<Instant>,
-    reopened: bool,
+    blocked_popup: bool,
 }
 
 impl StartAttempts {
-    fn action(&self, now: Instant, button: Option<(f64, f64)>) -> StartAction {
+    fn action(&self, now: Instant, opened: Instant, button: Option<(f64, f64)>) -> StartAction {
         let elapsed = self.last_click.map(|time| now.duration_since(time));
-        if elapsed.is_some_and(|elapsed| elapsed >= REOPEN_DELAY) {
-            return if self.reopened {
-                StartAction::TimedOut
-            } else {
-                StartAction::Reopen
-            };
+        if now.duration_since(opened) >= START_TIMEOUT
+            || elapsed.is_some_and(|elapsed| elapsed >= MANUAL_START_DELAY)
+        {
+            return StartAction::ShowBrowser;
         }
+        let (max_clicks, delay) = if self.blocked_popup {
+            (3, POPUP_RETRY_DELAY)
+        } else {
+            (2, CLICK_DELAY)
+        };
         if let Some((x, y)) = button
-            && self.clicks < 2
-            && elapsed.is_none_or(|elapsed| elapsed >= CLICK_DELAY)
+            && self.clicks < max_clicks
+            && elapsed.is_none_or(|elapsed| elapsed >= delay)
         {
             return StartAction::Click(x, y);
         }
@@ -372,33 +464,31 @@ impl StartAttempts {
 
 #[derive(Clone, Copy)]
 enum StartWait {
-    Download(Instant),
+    Automatic(Instant),
     Verification(Instant),
+    Manual(Instant),
 }
 
 impl StartWait {
     fn observe(&mut self, now: Instant, verification: bool) {
         match (*self, verification) {
-            (Self::Download(_), true) => *self = Self::Verification(now),
-            (Self::Verification(_), false) => *self = Self::Download(now),
+            (Self::Automatic(_), true) => *self = Self::Verification(now),
+            (Self::Verification(_), false) => *self = Self::Automatic(now),
             _ => {}
         }
     }
 
-    fn timeout(self, now: Instant) -> Option<&'static str> {
-        let (since, limit, message) = match self {
-            Self::Download(since) => (
+    fn timeout(self, now: Instant, verifying: bool) -> Option<&'static str> {
+        let (since, message) = match self {
+            Self::Automatic(_) => return None,
+            Self::Verification(since) => (since, "Đã hết 5 phút chờ xác minh Cloudflare."),
+            Self::Manual(since) if verifying => (since, "Đã hết 5 phút chờ xác minh Cloudflare."),
+            Self::Manual(since) => (
                 since,
-                START_TIMEOUT,
-                "Trình duyệt chưa bắt đầu tải sau 60 giây.",
-            ),
-            Self::Verification(since) => (
-                since,
-                VERIFICATION_TIMEOUT,
-                "Đã hết 5 phút chờ xác minh Cloudflare.",
+                "Trình duyệt chưa bắt đầu tải. Hãy bấm Download trong cửa sổ trình duyệt khi thử lại.",
             ),
         };
-        (now.duration_since(since) >= limit).then_some(message)
+        (now.duration_since(since) >= USER_ACTION_TIMEOUT).then_some(message)
     }
 }
 
@@ -409,6 +499,8 @@ struct ActivePart {
     start_attempts: StartAttempts,
     click: Option<DownloadClick>,
     probe: Option<Receiver<serde_json::Value>>,
+    verification_response: bool,
+    download_challenged: bool,
     operation: Option<ICoreWebView2DownloadOperation>,
     progress: Progress,
 }
@@ -428,11 +520,13 @@ impl ActivePart {
         view.load_url(task.part.url.as_str())?;
         let now = Instant::now();
         Ok(Self {
-            start_wait: StartWait::Download(now),
+            start_wait: StartWait::Automatic(now),
             last_poll: now,
             start_attempts: StartAttempts::default(),
             click: None,
-            probe: Default::default(),
+            probe: None,
+            verification_response: false,
+            download_challenged: false,
             operation: None,
             progress: Progress {
                 current,
@@ -453,7 +547,15 @@ impl ActivePart {
     ) -> Result<Step, Box<dyn Error>> {
         let elapsed = self.last_poll.elapsed().as_secs_f64().max(0.001);
         self.last_poll = Instant::now();
-        if let Some(started) = slot.borrow_mut().result.take() {
+        let (started, response, blocked_popup) = {
+            let mut slot = slot.borrow_mut();
+            (
+                slot.result.take(),
+                slot.mirror_response.take(),
+                std::mem::take(&mut slot.blocked_popup),
+            )
+        };
+        if let Some(started) = started {
             match started {
                 Starting::Transfer(operation) => self.operation = Some(operation),
                 Starting::Existing => return Ok(Step::Existing),
@@ -485,6 +587,22 @@ impl ActivePart {
         }
 
         let now = self.last_poll;
+        match response {
+            Some(MirrorResponse::PageChallenge | MirrorResponse::PageLoaded) => {
+                self.verification_response =
+                    matches!(response, Some(MirrorResponse::PageChallenge));
+                // A queued result can describe the document preceding this response.
+                self.probe = None;
+            }
+            Some(MirrorResponse::DownloadChallenge) => {
+                self.download_challenged = true;
+                if matches!(self.start_wait, StartWait::Automatic(_)) {
+                    self.start_wait = StartWait::Manual(now);
+                    self.click = None;
+                }
+            }
+            None => {}
+        }
         let probe = if let Some(receiver) = self.probe.take() {
             match receiver.try_recv() {
                 Ok(value) => Some(value),
@@ -497,38 +615,31 @@ impl ActivePart {
         } else {
             None
         };
+        let verifying = self.verification_response || probe.as_ref().is_some_and(|p| p == "verify");
         let mut button = None;
-        if let Some(probe) = probe {
-            if !probe.is_null() {
-                self.start_wait.observe(now, probe == "verify");
-            }
-            if probe == "verify" {
-                self.start_attempts.clicks = 0;
-                self.start_attempts.last_click = None;
-                self.click = None;
-            }
+        if verifying {
+            self.start_wait.observe(now, true);
+            self.start_attempts = StartAttempts::default();
+            self.click = None;
+        } else if let Some(probe) = probe.filter(|p| !p.is_null()) {
+            self.start_wait.observe(now, false);
             if probe == "missing" {
                 return Ok(Step::Missing);
             }
-            if self.show_verification() {
-                self.progress.status =
-                    Some("Đang chờ xác minh Cloudflare trong cửa sổ trình duyệt…");
-            } else if probe.is_array() {
-                self.progress.status = Some("Đang chờ trình duyệt bắt đầu tải…");
-                button = probe[0].as_f64().zip(probe[1].as_f64());
-            } else {
-                self.progress.status = Some("Đang mở trang tải trong trình duyệt…");
-            }
+            button = probe[0].as_f64().zip(probe[1].as_f64());
         }
-        if let Some(error) = self.start_wait.timeout(now) {
+        if let Some(error) = self.start_wait.timeout(now, verifying) {
             return Err(error.into());
         }
-        if let StartWait::Download(_) = self.start_wait {
+        if let StartWait::Automatic(opened) = self.start_wait {
+            if blocked_popup && self.start_attempts.last_click.is_some() {
+                self.start_attempts.blocked_popup = true;
+            }
             if let Some(click) = self.click.take() {
                 self.click = click.poll(core)?;
             }
             let button = button.filter(|_| self.click.is_none());
-            match self.start_attempts.action(now, button) {
+            match self.start_attempts.action(now, opened, button) {
                 StartAction::Wait => {}
                 StartAction::Click(x, y) => {
                     self.click = Some(DownloadClick::Press(
@@ -538,30 +649,40 @@ impl ActivePart {
                     ));
                     self.start_attempts.clicks += 1;
                     self.start_attempts.last_click = Some(now);
+                    self.start_attempts.blocked_popup = false;
                 }
-                StartAction::Reopen => {
-                    self.reopen(core, view)?;
-                    self.start_attempts = StartAttempts {
-                        reopened: true,
-                        ..Default::default()
-                    };
-                    self.probe = None;
+                StartAction::ShowBrowser => {
+                    self.start_wait = StartWait::Manual(now);
                     self.click = None;
-                    self.progress.status = Some("Đang mở lại trang tải trong trình duyệt…");
-                    return Ok(Step::Waiting);
-                }
-                StartAction::TimedOut => {
-                    return Err(
-                        "Trình duyệt chưa bắt đầu tải sau khi Getlink đã mở lại trang.".into(),
-                    );
                 }
             }
         }
+        self.progress.status = Some(match self.start_wait {
+            StartWait::Verification(_) => "Hãy xác minh Cloudflare trong cửa sổ trình duyệt…",
+            StartWait::Manual(_) if verifying => {
+                "Hãy xác minh Cloudflare trong cửa sổ trình duyệt…"
+            }
+            StartWait::Manual(_) if self.download_challenged => {
+                "Cloudflare chặn yêu cầu tải. Hãy kiểm tra cửa sổ trình duyệt và bấm lại Download…"
+            }
+            StartWait::Manual(_) => "Hãy bấm Download trong cửa sổ trình duyệt…",
+            StartWait::Automatic(_) if self.start_attempts.last_click.is_some() => {
+                "Đang chờ trình duyệt bắt đầu tải…"
+            }
+            StartWait::Automatic(_) => "Đang mở trang tải trong trình duyệt…",
+        });
         if self.probe.is_some() {
             return Ok(Step::Waiting);
         }
         let (send, receive) = mpsc::channel();
-        let script = PAGE_PROBE.replace("__PART_ID__", &serde_json::to_string(&self.task.id)?);
+        let auto_click = matches!(self.start_wait, StartWait::Automatic(_));
+        let canonical_path = format!("/f/{}", self.task.id);
+        let script = PAGE_PROBE
+            .replace(
+                "__PART_PATHS__",
+                &serde_json::to_string(&[self.task.part.url.path(), canonical_path.as_str()])?,
+            )
+            .replace("__AUTO_CLICK__", if auto_click { "true" } else { "false" });
         view.evaluate_script_with_callback(&script, move |value| {
             let _ = send.send(serde_json::from_str(&value).unwrap_or(serde_json::Value::Null));
         })?;
@@ -569,24 +690,8 @@ impl ActivePart {
         Ok(Step::Waiting)
     }
 
-    fn reopen(&self, core: &ICoreWebView2, view: &WebView) -> Result<(), Box<dyn Error>> {
-        let mut source = PWSTR::null();
-        unsafe { core.Source(&mut source)? };
-        let current = Url::parse(&CoTaskMemPWSTR::from(source).to_string()).ok();
-        unsafe { core.Stop()? };
-        if current.is_some_and(|url| {
-            url.origin() == self.task.part.url.origin() && url.path() == self.task.part.url.path()
-        }) {
-            unsafe { core.Reload()? };
-        } else {
-            view.load_url(self.task.part.url.as_str())?;
-        }
-        Ok(())
-    }
-
-    fn show_verification(&self) -> bool {
-        self.operation.is_none()
-            && matches!(self.start_wait, StartWait::Verification(since) if since.elapsed() >= VERIFICATION_DELAY)
+    fn show_browser(&self) -> bool {
+        self.operation.is_none() && !matches!(self.start_wait, StartWait::Automatic(_))
     }
 
     fn cancel(&self) {
@@ -623,7 +728,7 @@ pub fn download_all(
     let window = WindowBuilder::new()
         // Winit and Tao use the same default Win32 class with incompatible callbacks.
         .with_window_classname("Getlink Download Browser")
-        .with_title("Getlink · Xác minh Cloudflare")
+        .with_title("Getlink · Trình duyệt tải xuống")
         .with_inner_size(LogicalSize::new(840.0, 640.0))
         .with_visible(false)
         .with_focused(false)
@@ -634,6 +739,8 @@ pub fn download_all(
         .join("Getlink")
         .join("WebView2");
     let mut context = WebContext::new(Some(profile));
+    let slot = Rc::new(RefCell::new(DownloadSlot::default()));
+    let popup_slot = slot.clone();
     let view = WebViewBuilder::new_with_web_context(&mut context)
         .with_additional_browser_args("")
         .with_navigation_handler(|url| {
@@ -641,11 +748,16 @@ pub fn download_all(
                 .ok()
                 .is_some_and(|url| allowed_file_url(&url))
         })
-        .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
+        .with_new_window_req_handler(move |url, _| {
+            if !Url::parse(&url).is_ok_and(|url| allowed_file_url(&url)) {
+                popup_slot.borrow_mut().blocked_popup = true;
+            }
+            NewWindowResponse::Deny
+        })
         .build(&window)
         .map_err(|error| format!("Không mở được trình duyệt WebView2: {error}"))?;
     let core = unsafe { view.controller().CoreWebView2()? };
-    let slot = Rc::new(RefCell::new(DownloadSlot::default()));
+    install_page_response_handler(&core, slot.clone())?;
     install_download_permission_handler(&core, slot.clone())?;
     install_download_handler(&core, slot.clone())?;
 
@@ -653,7 +765,7 @@ pub fn download_all(
         let task = Rc::new(FileTask::new(part, &folder, temporary.path())?);
         Ok(ActivePart::new(task, number, plan.count, &slot, &view)?)
     };
-    let mut verification_visible = false;
+    let mut browser_visible = false;
     let mut active = start(first, first_part)?;
     report(&active.progress);
     events.run_return(|event, _, flow| {
@@ -676,10 +788,10 @@ pub fn download_all(
             return;
         }
         let step = active.update(&core, &view, &slot);
-        let show_verification = matches!(step, Ok(Step::Waiting)) && active.show_verification();
-        if verification_visible != show_verification {
-            window.set_visible(show_verification);
-            verification_visible = show_verification;
+        let show_browser = matches!(step, Ok(Step::Waiting)) && active.show_browser();
+        if browser_visible != show_browser {
+            window.set_visible(show_browser);
+            browser_visible = show_browser;
         }
         report(&active.progress);
         match step {
@@ -728,6 +840,60 @@ mod tests {
     use super::*;
 
     #[test]
+    fn accepts_the_servers_filename_when_webview_adds_a_duplicate_suffix() {
+        let expected = "game.part01.rar";
+        let suggested = Path::new("C:/Downloads/game.part01 (1).rar");
+        assert!(matches_download_name(expected, Path::new(expected), ""));
+        assert!(matches_download_name(
+            expected,
+            suggested,
+            r#"attachment; filename="game.part01.rar""#,
+        ));
+        assert!(matches_download_name(
+            expected,
+            suggested,
+            "attachment; filename*=UTF-8''game.part01%2Erar",
+        ));
+        assert!(!matches_download_name(expected, suggested, ""));
+        assert!(!matches_download_name(
+            expected,
+            suggested,
+            r#"attachment; filename="game.part02.rar""#,
+        ));
+    }
+
+    #[test]
+    fn recognizes_both_mirror_page_urls_and_the_download_action_for_the_current_part() {
+        let folder = tempfile::tempdir().unwrap();
+        let part = Part {
+            url: Url::parse("https://fuckingfast.co/test123#game.part01.rar").unwrap(),
+            name: Some("game.part01.rar".into()),
+        };
+        let task = FileTask::new(&part, folder.path(), folder.path()).unwrap();
+        for (url, expected) in [
+            (
+                "https://fuckingfast.co/test123",
+                Some(MirrorRequest::FilePage),
+            ),
+            (
+                "https://fuckingfast.co/f/test123/",
+                Some(MirrorRequest::FilePage),
+            ),
+            (
+                "https://fuckingfast.co/f/test123/go",
+                Some(MirrorRequest::DownloadAction),
+            ),
+            ("https://fuckingfast.co/f/other/go", None),
+            ("https://fuckingfast.co:444/f/test123", None),
+        ] {
+            assert_eq!(
+                MirrorRequest::for_task(&task, &Url::parse(url).unwrap()),
+                expected
+            );
+        }
+    }
+
+    #[test]
     fn automatic_download_permission_is_limited_to_the_mirror_origins() {
         for (url, expected) in [
             ("https://fuckingfast.co/", true),
@@ -746,73 +912,88 @@ mod tests {
     }
 
     #[test]
-    fn reopens_an_unresponsive_download_page_once() {
+    fn shows_the_current_page_when_automatic_download_does_not_start() {
         let now = Instant::now();
         let button = Some((10.0, 20.0));
         let mut attempts = StartAttempts::default();
         assert!(matches!(
-            attempts.action(now, button),
+            attempts.action(now, now, button),
             StartAction::Click(..)
         ));
         attempts.clicks = 1;
         attempts.last_click = Some(now);
-        assert!(matches!(attempts.action(now, button), StartAction::Wait));
         assert!(matches!(
-            attempts.action(now + CLICK_DELAY, button),
+            attempts.action(now, now, button),
+            StartAction::Wait
+        ));
+        assert!(matches!(
+            attempts.action(now + CLICK_DELAY, now, button),
             StartAction::Click(..)
         ));
         attempts.clicks = 2;
         attempts.last_click = Some(now + CLICK_DELAY);
-        let deadline = now + CLICK_DELAY + REOPEN_DELAY;
         assert!(matches!(
-            attempts.action(deadline, None),
-            StartAction::Reopen
+            attempts.action(now + CLICK_DELAY + MANUAL_START_DELAY, now, button),
+            StartAction::ShowBrowser
         ));
-        let reopened = StartAttempts {
-            reopened: true,
-            ..Default::default()
-        };
         assert!(matches!(
-            reopened.action(deadline, button),
-            StartAction::Click(..)
-        ));
-        let retried = StartAttempts {
-            clicks: 1,
-            last_click: Some(deadline),
-            ..reopened
-        };
-        assert!(matches!(
-            retried.action(deadline + REOPEN_DELAY, None),
-            StartAction::TimedOut
+            StartAttempts::default().action(now + START_TIMEOUT, now, None),
+            StartAction::ShowBrowser
         ));
     }
 
     #[test]
-    fn gives_download_start_and_cloudflare_their_own_deadlines() {
+    fn retries_a_blocked_popup_early_and_limits_the_extra_click() {
         let now = Instant::now();
-        let mut wait = StartWait::Download(now);
-        let first_minute = now + Duration::from_secs(60);
-        assert!(wait.timeout(first_minute - POLL).is_none());
-        assert_eq!(
-            wait.timeout(first_minute),
-            Some("Trình duyệt chưa bắt đầu tải sau 60 giây.")
-        );
+        let button = Some((10.0, 20.0));
+        let mut attempts = StartAttempts {
+            clicks: 2,
+            last_click: Some(now),
+            blocked_popup: true,
+        };
+        assert!(matches!(
+            attempts.action(now + POPUP_RETRY_DELAY - POLL, now, button),
+            StartAction::Wait
+        ));
+        assert!(matches!(
+            attempts.action(now + POPUP_RETRY_DELAY, now, button),
+            StartAction::Click(..)
+        ));
+        attempts.clicks = 3;
+        assert!(matches!(
+            attempts.action(now + POPUP_RETRY_DELAY, now, button),
+            StartAction::Wait
+        ));
+    }
 
+    #[test]
+    fn waits_for_verification_before_retrying_automatic_download() {
+        let now = Instant::now();
+        let mut wait = StartWait::Automatic(now);
         let verification = now + Duration::from_secs(55);
         wait.observe(verification, true);
-        wait.observe(first_minute, true);
-        let verification_deadline = verification + Duration::from_secs(300);
-        assert!(wait.timeout(verification_deadline - POLL).is_none());
+        wait.observe(now + START_TIMEOUT, true);
+        let verification_deadline = verification + USER_ACTION_TIMEOUT;
+        assert!(wait.timeout(verification_deadline - POLL, true).is_none());
         assert_eq!(
-            wait.timeout(verification_deadline),
+            wait.timeout(verification_deadline, true),
             Some("Đã hết 5 phút chờ xác minh Cloudflare.")
         );
 
         let verified = verification + Duration::from_secs(180);
         wait.observe(verified, false);
-        wait.observe(verified + Duration::from_secs(30), false);
-        assert!(wait.timeout(verified + Duration::from_secs(59)).is_none());
-        assert!(wait.timeout(verified + Duration::from_secs(60)).is_some());
+        assert!(matches!(wait, StartWait::Automatic(since) if since == verified));
+
+        let mut manual = StartWait::Manual(now);
+        manual.observe(verification, true);
+        manual.observe(verified, false);
+        assert!(matches!(manual, StartWait::Manual(since) if since == now));
+        assert!(
+            manual
+                .timeout(now + USER_ACTION_TIMEOUT - POLL, false)
+                .is_none()
+        );
+        assert!(manual.timeout(now + USER_ACTION_TIMEOUT, false).is_some());
     }
 
     #[test]

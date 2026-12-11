@@ -244,13 +244,24 @@ fn open_part(client: &Client, part: &Part) -> Result<Option<Response>, Box<dyn E
 }
 
 fn response_name(response: &Response) -> Option<String> {
-    let header = response
+    response
         .headers()
         .get(CONTENT_DISPOSITION)
-        .and_then(|value| value.to_str().ok());
+        .and_then(|value| value.to_str().ok())
+        .and_then(content_disposition_name)
+        .or_else(|| {
+            response
+                .url()
+                .path_segments()?
+                .next_back()
+                .and_then(mirrors::archive_name)
+        })
+}
+
+pub(crate) fn content_disposition_name(header: &str) -> Option<String> {
     header
-        .into_iter()
-        .flat_map(|value| value.split(';').skip(1))
+        .split(';')
+        .skip(1)
         .filter_map(|piece| piece.trim().split_once('='))
         .find_map(|(key, value)| {
             if key.eq_ignore_ascii_case("filename*") {
@@ -260,13 +271,6 @@ fn response_name(response: &Response) -> Option<String> {
             } else {
                 None
             }
-        })
-        .or_else(|| {
-            response
-                .url()
-                .path_segments()?
-                .next_back()
-                .and_then(mirrors::archive_name)
         })
 }
 
